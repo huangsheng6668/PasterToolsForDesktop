@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -37,7 +37,11 @@ jobs:
           tag="v$version"
           [[ "$MESSAGE" == "release: sign $tag" ]]
           [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
-          [[ "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" == "$(git rev-parse HEAD^)" ]]
+          source="$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)"
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$source" HEAD^
+          # Only integration tests and CI workflows may change after building.
+          git diff --exit-code "$source" HEAD^ -- . ':(exclude)apps/*/tests/**' ':(exclude)crates/*/tests/**' ':(exclude).github/workflows/publish-signed.yml' ':(exclude).github/workflows/ci.yml'
           git diff --exit-code HEAD^ HEAD -- . ":(exclude)docs/releases/$tag/*.sig"
           dest="$RUNNER_TEMP/verified"
           mkdir -p "$dest"

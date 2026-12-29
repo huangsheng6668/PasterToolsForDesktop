@@ -119,18 +119,25 @@ jobs:
           fi
           ls -la "$dest"
 
+      # Match release.yml. Starting Cargo under pwsh exports its module path to
+      # ocr-rs, whose Windows PowerShell 5 child needs the system Archive module.
       - name: Rust format check
+        shell: bash
         run: npm run fmt:rust:check
 
       - name: Rust clippy (deny warnings)
+        shell: bash
         run: npm run lint:rust
 
       - name: Rust check (workspace)
+        shell: bash
         run: cargo check --locked --workspace --all-targets
 
       - name: Rust tests (workspace)
+        shell: bash
         run: cargo test --locked --workspace
 
       - name: Link Manga-OCR sidecar with the production ONNX backend
+        shell: bash
         if: runner.os == 'Windows' || (runner.os == 'macOS' && runner.arch == 'ARM64')
         run: cargo build --locked -p mocr-engine --features onnx --bin mocr_engine

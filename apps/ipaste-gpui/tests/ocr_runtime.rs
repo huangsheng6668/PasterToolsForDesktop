@@ -16,7 +16,7 @@ use ipaste_core::model::{CollectionKind, OcrMode};
 use ipaste_core::util::hash_bytes;
 use ipaste_gpui::{AppBootstrap, AppContext, NativeAppConfig};
 use ipaste_ocr::installer::sha256_hex;
-use ipaste_ocr::types::{OcrEngineId, OcrError, OcrLanguage, OcrResult};
+use ipaste_ocr::types::{OcrEngineId, OcrError, OcrLanguage};
 use ipaste_platform::capture::{
     CaptureError, DisplayFrame, LogicalSelection, ScreenshotCapturePort,
 };
@@ -342,7 +342,7 @@ fn capture_error_tokens_cover_unsupported_platform_and_unknown_session() {
 fn recognize_without_models_reports_model_not_installed() {
     let f = start_fixture(Vec::new());
 
-    let result: OcrResult = f
+    let result = f
         .ctx
         .commands()
         .recognize_ocr(
