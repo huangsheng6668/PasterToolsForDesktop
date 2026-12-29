@@ -493,6 +493,14 @@ impl AppCommands {
         self.dispatch(move |store, _, _| store.get_item(&id, collection))
     }
 
+    pub(crate) fn rename_clip(
+        &self,
+        target: ipaste_core::store::ClipNameTarget,
+        name: String,
+    ) -> UiTask<()> {
+        self.dispatch(move |store, _, _| store.rename_clip(&target, name))
+    }
+
     pub fn update_clip_content(
         &self,
         id: String,
@@ -1075,7 +1083,7 @@ impl AppCommands {
             let samples: [(&str, &str, Option<&str>); 8] = [
                 (
                     "text",
-                    "PasterToolsForDesktop GPUI 1.0.0 native preview ready for Windows & macOS smoke testing.",
+                    concat!("PasterToolsForDesktop GPUI ", env!("CARGO_PKG_VERSION"), " native preview ready for Windows & macOS smoke testing."),
                     Some("Release Note"),
                 ),
                 (
@@ -1090,7 +1098,7 @@ impl AppCommands {
                 ),
                 (
                     "text",
-                    "fn main() { println!(\"Hello from PasterToolsForDesktop GPUI 1.0.0\"); }",
+                    concat!("fn main() { println!(\"Hello from PasterToolsForDesktop GPUI ", env!("CARGO_PKG_VERSION"), "\"); }"),
                     Some("Rust Snippet"),
                 ),
                 (
@@ -1106,7 +1114,7 @@ impl AppCommands {
                 ),
                 (
                     "text",
-                    "🚀 GPUI 1.0.0 native preview — zero WebView2 dependency",
+                    concat!("🚀 GPUI ", env!("CARGO_PKG_VERSION"), " native preview — zero WebView2 dependency"),
                     Some("Emoji Sample"),
                 ),
             ];

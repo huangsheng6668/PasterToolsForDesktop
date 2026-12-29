@@ -40,6 +40,37 @@ use crate::util::{
     DEFAULT_SHORTCUT, MASKED_SECRET_SENTINEL,
 };
 
+/// 编辑备注时只保留定位和并发校验所需的字段，不复制剪贴正文。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipNameTarget {
+    pub id: String,
+    pub category_id: Option<String>,
+    pub content_hash: String,
+    pub display_name: Option<String>,
+}
+
+impl From<&ClipItem> for ClipNameTarget {
+    fn from(clip: &ClipItem) -> Self {
+        Self {
+            id: clip.id.clone(),
+            category_id: None,
+            content_hash: clip.content_hash.clone(),
+            display_name: clip.display_name.clone(),
+        }
+    }
+}
+
+impl From<&CategoryItem> for ClipNameTarget {
+    fn from(item: &CategoryItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            category_id: Some(item.category_id.clone()),
+            content_hash: item.content_hash.clone(),
+            display_name: item.display_name.clone(),
+        }
+    }
+}
+
 /// 显式数据库与图片目录路径（由 `ipaste-platform` 解析后传入，core 不猜路径）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorePaths {
@@ -1255,6 +1286,42 @@ impl Store {
                 .optional()
                 .map_err(|e| AppError::store(e.to_string())),
         }
+    }
+
+    /// Compare and update atomically. A saved snapshot has its own name, even
+    /// when the original history item or another copy has the same content.
+    pub fn rename_clip(&self, target: &ClipNameTarget, name: String) -> Result<(), AppError> {
+        let name = clean_display_name(Some(name)).map_err(AppError::invalid_input)?;
+        if name.as_deref().is_some_and(|s| s.contains(['\r', '\n'])) {
+            return Err(AppError::invalid_input("备注只能填写一行"));
+        }
+        let conn = self.connect()?;
+        let changed = match &target.category_id {
+            None => conn.execute(
+                "UPDATE clips SET display_name = ?1
+                 WHERE id = ?2 AND content_hash = ?3 AND display_name IS ?4",
+                params![name, target.id, target.content_hash, target.display_name],
+            ),
+            Some(category) => conn.execute(
+                "UPDATE category_items SET display_name = ?1, updated_at = ?2, sync_state = 'local'
+                 WHERE id = ?3 AND category_id = ?4 AND content_hash = ?5 AND display_name IS ?6",
+                params![
+                    name,
+                    now(),
+                    target.id,
+                    category,
+                    target.content_hash,
+                    target.display_name
+                ],
+            ),
+        }
+        .map_err(|e| AppError::store(e.to_string()))?;
+        if changed == 0 {
+            return Err(AppError::invalid_input(
+                "条目已修改或移除，请重新选择后编辑备注",
+            ));
+        }
+        Ok(())
     }
 
     pub fn update_clip_content(

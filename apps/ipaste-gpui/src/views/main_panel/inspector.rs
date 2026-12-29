@@ -15,6 +15,7 @@ use crate::views::main_panel::clip_row::ClipRowModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorAction {
+    EditNote,
     Copy,
     OpenViewer,
     Collapse,
@@ -70,6 +71,7 @@ pub fn render_inspector(
     };
 
     let on_copy = on_action.clone();
+    let on_note = on_action.clone();
     let on_viewer = on_action.clone();
     let on_viewer_body = on_action.clone();
     let on_trailing = on_action.clone();
@@ -106,7 +108,9 @@ pub fn render_inspector(
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text_1)
-                .child(if cards {
+                .child(if let Some(note) = item.display_name {
+                    note.to_owned()
+                } else if cards {
                     if zh {
                         format!("预览 · {type_label}")
                     } else {
@@ -116,6 +120,16 @@ pub fn render_inspector(
                     type_label.to_owned()
                 }),
         )
+        .child(inspector_icon_btn(
+            "pencil",
+            if zh {
+                "编辑备注 (F2)"
+            } else {
+                "Edit note (F2)"
+            },
+            theme,
+            move |w, cx| on_note(InspectorAction::EditNote, w, cx),
+        ))
         .when(!cards, |el| {
             el.child(inspector_icon_btn(
                 "maximize",
@@ -268,25 +282,7 @@ fn render_inspector_body(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .overflow_hidden()
-        .when(
-            !item.title.is_empty()
-                && !item.full_text.starts_with(item.title)
-                && item.clip_type != "image",
-            |body| {
-                body.child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .flex_shrink_0()
-                        .text_size(px(15.))
-                        .line_height(px(21.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_1)
-                        .child(item.title.to_owned()),
-                )
-            },
-        );
+        .overflow_hidden();
 
     if item.clip_type == "color" {
         if let Some((r, g, b)) = parse_hex_color(item.full_text) {

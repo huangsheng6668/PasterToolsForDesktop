@@ -15,6 +15,7 @@ pub(crate) const COLORS: [&str; 7] = [
 
 #[derive(Clone)]
 pub(crate) enum CategoryAction {
+    EditNote,
     Manage,
     Save,
     Remove,
@@ -41,13 +42,13 @@ pub(crate) struct CategoryPage {
     pub error: Option<String>,
 }
 
-pub(crate) fn button(
+pub(crate) fn button<A: Clone + 'static>(
     selector: impl Into<String>,
     label: &'static str,
     primary: bool,
     theme: ThemeTokens,
-    action: CategoryAction,
-    on_action: impl Fn(CategoryAction, &mut Window, &mut App) + 'static,
+    action: A,
+    on_action: impl Fn(A, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let selector = selector.into();
     div()

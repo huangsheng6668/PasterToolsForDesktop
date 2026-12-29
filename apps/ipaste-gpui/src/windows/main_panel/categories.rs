@@ -241,6 +241,7 @@ impl MainPanelWindow {
         }
         let page = &mut self.category_ui.page;
         match action {
+            Action::EditNote => self.begin_note(window, cx),
             Action::Save | Action::Manage => {
                 let source = if matches!(action, Action::Save) {
                     if self.state.selected_source() != Some(PanelCollection::History) {

@@ -1,6 +1,7 @@
 //! GPUI 主面板窗口壳（默认 560×620，side 布局 720×620；严格消费 `MainPanelState` 与 `AppCommands`）。
 
 mod categories;
+mod notes;
 mod reuse;
 
 #[cfg(windows)]
@@ -42,6 +43,7 @@ use crate::views::main_panel::category_rail::{render_category_rail, CategoryRail
 use crate::views::main_panel::clip_list::{render_clip_list, ClipListAction, ClipListViewport};
 use crate::views::main_panel::clip_row::{ClipRowModel, RowStatsCache};
 use crate::views::main_panel::inspector::{render_inspector, InspectorAction};
+use crate::views::main_panel::note::render_note_editor;
 use crate::views::main_panel::search_bar::{render_search_bar, SearchBarAction, SearchBarState};
 use crate::views::main_panel::toast::{render_error_banner, render_toast};
 use crate::views::main_panel::type_filter::{render_type_filter, TypeFilterCounts};
@@ -194,6 +196,7 @@ pub struct MainPanelWindow {
     pub search_input: Entity<TextInputWindow>,
     panel_focus_handle: FocusHandle,
     category_ui: categories::CategoryUi,
+    note: Option<notes::NoteEditor>,
     pub layout: PanelLayout,
     pub language: Language,
     pub last_rendered_row_count: usize,
@@ -290,7 +293,7 @@ impl MainPanelWindow {
             &search_input,
             window,
             |this, input, event: &TextInputEvent, window, cx| {
-                if this.category_ui.page.is_some() {
+                if this.category_ui.page.is_some() || this.note.is_some() {
                     return;
                 }
                 // GPUI can deliver multiple edits from one update together. Ignore
@@ -378,6 +381,7 @@ impl MainPanelWindow {
             state,
             search_input,
             category_ui,
+            note: None,
             panel_focus_handle,
             // A cached tray window can still have the previous session's wide bounds.
             layout: layout_override.unwrap_or_else(|| {
@@ -422,7 +426,11 @@ impl MainPanelWindow {
     /// existing window. A missing target must replace any previous paste target.
     pub(crate) fn reactivate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commands = self.commands.as_ref().map(AppCommands::for_panel);
-        if self.category_ui.page.is_none() {
+        if let Some(editor) = &self.note {
+            if !editor.saving {
+                window.focus(&editor.input.read(cx).focus_handle(cx));
+            }
+        } else if self.category_ui.page.is_none() {
             window.focus(&self.search_input.read(cx).focus_handle(cx));
         }
         window.activate_window();
@@ -1434,6 +1442,13 @@ impl MainPanelWindow {
             cx.stop_propagation();
             return;
         }
+        if let Some(editor) = &self.note {
+            // Enter, Escape, Backspace and IME composition belong to the note input.
+            if editor.saving || ev.keystroke.key == "tab" {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.category_ui.page.is_some() {
             // 分类对话框不能把长按当成第二次确认或关闭。
             if ev.is_held
@@ -1463,6 +1478,14 @@ impl MainPanelWindow {
         let mods = &ev.keystroke.modifiers;
         let primary = mods.platform || mods.control;
         let key_str = ev.keystroke.key.as_str();
+
+        if key_str.eq_ignore_ascii_case("f2") && *mods == gpui::Modifiers::default() {
+            if !ev.is_held {
+                self.begin_note(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         // 切换捕获、置顶和布局等操作每次按下只执行一次。
         if primary && !mods.alt && !ev.is_held {
@@ -1602,7 +1625,7 @@ impl MainPanelWindow {
             state.page.clips.get(index).map(|clip| ClipRowModel {
                 id: &clip.id,
                 clip_type: &clip.clip_type,
-                title: clip.display_name.as_deref().unwrap_or(&clip.preview_text),
+                display_name: clip.display_name.as_deref(),
                 subtitle: &clip.preview_text,
                 full_text: &clip.text,
                 stats: cache.analyze(&clip.clip_type, &clip.content_hash, &clip.text),
@@ -1613,7 +1636,7 @@ impl MainPanelWindow {
             state.snapshot_at(index).map(|item| ClipRowModel {
                 id: &item.id,
                 clip_type: &item.clip_type,
-                title: item.display_name.as_deref().unwrap_or(&item.preview_text),
+                display_name: item.display_name.as_deref(),
                 subtitle: &item.preview_text,
                 full_text: &item.text,
                 stats: cache.analyze(&item.clip_type, &item.content_hash, &item.text),
@@ -1948,9 +1971,13 @@ impl Render for MainPanelWindow {
                     let selected = drawn_id.clone();
                     move |action, window, cx| {
                         let _ = panel_entity_tab.update(cx, |panel, cx| {
-                            if matches!(action, CategoryAction::Save | CategoryAction::Remove)
-                                && (drawn_request != panel.state.search_request_id
-                                    || panel.state.selected_id != selected)
+                            if matches!(
+                                action,
+                                CategoryAction::Save
+                                    | CategoryAction::Remove
+                                    | CategoryAction::EditNote
+                            ) && (drawn_request != panel.state.search_request_id
+                                || panel.state.selected_id != selected)
                             {
                                 return;
                             }
@@ -2006,6 +2033,7 @@ impl Render for MainPanelWindow {
                                     }
                                     match action {
                                         InspectorAction::Collapse => CardPreview::set(false, cx),
+                                        InspectorAction::EditNote => panel.begin_note(window, cx),
                                         InspectorAction::Copy => {
                                             panel.dispatch_and_run(
                                                 PanelEvent::Command(PanelCommand::Copy),
@@ -2101,7 +2129,25 @@ impl Render for MainPanelWindow {
                     },
                 ))
             });
-        root.flex_row().child(tools).child(content)
+        root.relative()
+            .flex_row()
+            .child(tools)
+            .child(content)
+            .when_some(self.note.as_ref(), |root, editor| {
+                editor.input.update(cx, |input, _| input.sync_theme(theme));
+                let panel = cx.entity().downgrade();
+                root.child(render_note_editor(
+                    editor.input.clone(),
+                    editor.target.category_id.is_some(),
+                    editor.saving,
+                    editor.error.as_deref(),
+                    zh,
+                    theme,
+                    move |action, window, cx| {
+                        let _ = panel.update(cx, |panel, cx| panel.note_action(action, window, cx));
+                    },
+                ))
+            })
     }
 }
 

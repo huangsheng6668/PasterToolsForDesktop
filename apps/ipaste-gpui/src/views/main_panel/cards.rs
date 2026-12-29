@@ -215,16 +215,16 @@ pub fn render_card(
     } else {
         let sample = truncate_preview_body(row.full_text, 240);
         let link = row.clip_type == "link";
-        let show_title =
-            !row.title.is_empty() && row.title != row.subtitle && !sample.starts_with(row.title);
+        let show_title = row.display_name.is_some();
         // Two 16px metadata rows, two 7px gaps and 20px padding/border.
         let lines = ((height - 66. - if show_title { 22. } else { 0. }) / 18.)
             .floor()
             .max(1.);
         body.gap(px(2.))
-            .when(show_title, |el| {
+            .when_some(row.display_name, |el, title| {
                 el.child(
                     div()
+                        .debug_selector(move || format!("card-note-{index}"))
                         .w_full()
                         .min_w_0()
                         .overflow_hidden()
@@ -234,7 +234,7 @@ pub fn render_card(
                         .text_color(theme.text_1)
                         .text_size(px(14.))
                         .line_height(px(20.))
-                        .child(truncate_preview_body(row.title, 85)),
+                        .child(title.to_owned()),
                 )
             })
             .child(
@@ -265,16 +265,10 @@ pub fn render_card(
                     }),
             )
     };
-    let metric = if row.clip_type == "image" {
-        truncate_preview_body(row.subtitle, 60)
-    } else if row.clip_type == "color" && !row.title.is_empty() && row.title != row.full_text {
-        format!(
-            "{}  ·  {}",
-            truncate_preview_body(row.title, 30),
-            row.metric(zh)
-        )
-    } else {
-        row.metric(zh)
+    let metric = match (row.clip_type, row.display_name) {
+        ("image" | "color", Some(note)) => note.to_owned(),
+        ("image", None) => truncate_preview_body(row.subtitle, 60),
+        _ => row.metric(zh),
     };
     div()
         .debug_selector(move || format!("clip-card-{index}"))

@@ -66,7 +66,7 @@ impl RowStatsCache {
 pub struct ClipRowModel<'a> {
     pub id: &'a str,
     pub clip_type: &'a str,
-    pub title: &'a str,
+    pub display_name: Option<&'a str>,
     pub subtitle: &'a str,
     pub full_text: &'a str,
     pub timestamp: &'a str,
@@ -225,7 +225,7 @@ pub fn render_clip_row(
                                             FontWeight::NORMAL
                                         })
                                         .text_color(theme.text_1)
-                                        .child(row.title.to_owned()),
+                                        .child(row.display_name.unwrap_or(row.subtitle).to_owned()),
                                 )
                                 .when(row.is_pinned, |title_row| {
                                     title_row.child(icon("pin", 11.0, theme.accent))

@@ -13,6 +13,10 @@ pub(crate) const BRAND_MARK: &str = "brand/ipaste.png";
 
 const ICONS: &[(&str, &str)] = &[
     (
+        "icons/pencil.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21l1.1-5.1L16.8 3.2a2.8 2.8 0 0 1 4 4L8.1 19.9 3 21ZM14.7 5.3l4 4"/></svg>"##,
+    ),
+    (
         "icons/search.svg",
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><path d="m20 20-3.8-3.8"/></svg>"##,
     ),

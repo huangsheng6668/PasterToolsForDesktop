@@ -9,7 +9,7 @@ use ipaste_core::model::{CapturedClipboardItem, SearchResult};
 use ipaste_core::store::backup::{
     create_verified_handoff_backup, restore_verified_backup, verify_database_integrity_readonly,
 };
-use ipaste_core::store::{Store, StorePaths};
+use ipaste_core::store::{ClipNameTarget, Store, StorePaths};
 use ipaste_core::util::hash_text;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -139,6 +139,95 @@ fn category_snapshot_survives_history_deletion() {
         std::path::Path::new(&cat_items[0].text).exists(),
         "分类仍引用的图片文件不得因删除历史而被删"
     );
+}
+
+#[test]
+fn clip_notes_are_searchable_independent_and_persist_without_changing_content() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    let (mut clip, _, _) = store
+        .insert_captured_item(text_clip("original body"))
+        .unwrap();
+    let cat = store
+        .create_category("Saved".into(), "#0f766e".into())
+        .unwrap();
+    let saved = store.save_clip_to_category(&clip.id, &cat.id).unwrap();
+    clip.favorite_count = 1;
+    store
+        .rename_clip(&ClipNameTarget::from(&clip), "  历史小记  ".into())
+        .unwrap();
+    store
+        .rename_clip(&ClipNameTarget::from(&saved), "分类小记".into())
+        .unwrap();
+    drop(store);
+
+    let (store, _) = open_isolated_store(&dir);
+    clip.display_name = Some("历史小记".into());
+    let page = store.list_clips_page(0, 20, "历史小记", "all").unwrap();
+    assert_eq!(page.clips, vec![clip.clone()]);
+    let SearchResult::CategoryHits { groups } = store
+        .search_with_fallback(0, 20, "分类小记", "all")
+        .unwrap()
+    else {
+        panic!("expected category match")
+    };
+    let item = &groups[0].items[0];
+    assert_eq!(item.display_name.as_deref(), Some("分类小记"));
+    assert_eq!(item.id, saved.id);
+    assert_eq!(item.text, saved.text);
+    assert_eq!(item.content_hash, saved.content_hash);
+    store
+        .rename_clip(&ClipNameTarget::from(&clip), "   ".into())
+        .unwrap();
+    assert!(store
+        .list_clips_page(0, 20, "历史小记", "all")
+        .unwrap()
+        .clips
+        .is_empty());
+    assert_eq!(store.snapshot().unwrap().page.clips[0].display_name, None);
+    store.delete_clip(&clip.id).unwrap();
+    store
+        .rename_clip(&ClipNameTarget::from(item), "".into())
+        .unwrap();
+    assert_eq!(
+        store.list_category_items(&cat.id).unwrap()[0].display_name,
+        None
+    );
+}
+
+#[test]
+fn clip_notes_reject_stale_writes_and_invalid_input() {
+    let dir = TempDir::new().unwrap();
+    let (store, _) = open_isolated_store(&dir);
+    let (clip, _, _) = store.insert_captured_item(text_clip("first text")).unwrap();
+    let original = ClipNameTarget::from(&clip);
+    assert!(store.rename_clip(&original, "字".repeat(81)).is_err());
+    assert!(store.rename_clip(&original, "a\nb".into()).is_err());
+    store.rename_clip(&original, "字".repeat(80)).unwrap();
+    assert!(store.rename_clip(&original, "stale".into()).is_err());
+    let cat = store
+        .create_category("Saved".into(), "#0f766e".into())
+        .unwrap();
+    let item = store.save_clip_to_category(&clip.id, &cat.id).unwrap();
+    assert_eq!(item.display_name, Some("字".repeat(80)));
+    let mut wrong = ClipNameTarget::from(&item);
+    wrong.category_id = Some("other".into());
+    assert!(store.rename_clip(&wrong, "wrong".into()).is_err());
+    let target = ClipNameTarget::from(&item);
+    store
+        .update_clip_content(
+            &item.id,
+            ipaste_core::model::CollectionKind::Category,
+            "new text".into(),
+        )
+        .unwrap();
+    assert!(store.rename_clip(&target, "stale".into()).is_err());
+    assert_eq!(
+        store.list_category_items(&cat.id).unwrap()[0].display_name,
+        item.display_name
+    );
+    store.delete_category_item(&cat.id, &item.id).unwrap();
+    assert!(store.rename_clip(&target, "deleted".into()).is_err());
 }
 
 #[test]

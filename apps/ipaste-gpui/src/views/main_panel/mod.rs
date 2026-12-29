@@ -5,6 +5,7 @@ pub mod category_rail;
 pub mod clip_list;
 pub mod clip_row;
 pub mod inspector;
+pub(crate) mod note;
 pub mod search_bar;
 mod thumbnail;
 pub mod toast;

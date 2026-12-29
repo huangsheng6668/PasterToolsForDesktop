@@ -113,6 +113,14 @@ pub(crate) fn render_category_rail(
                 })),
         )
         .when(rail.source.is_some(), |el| {
+            let el = el.child(button(
+                "clip-note",
+                if zh { "备注" } else { "Note" },
+                false,
+                theme,
+                CategoryAction::EditNote,
+                on_action.clone(),
+            ));
             if remove {
                 el.child(action_button(
                     "category-remove",

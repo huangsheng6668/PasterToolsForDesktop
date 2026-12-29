@@ -18,6 +18,161 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+fn replace_note(cx: &mut VisualTestContext, text: &str) {
+    redraw(cx);
+    assert!(cx.debug_bounds("note-input").is_some());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_keystrokes("backspace");
+    if !text.is_empty() {
+        cx.simulate_input(text);
+    }
+}
+
+#[gpui::test]
+fn clip_note_edits_saved_copy_from_cards_list_and_history_fallback(cx: &mut TestAppContext) {
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let before = commands.snapshot().recv().unwrap();
+    let events = app.subscribe();
+    let (view, win) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    wait_for_condition(win, |v| v.read(|a| !view.read(a).state.loading));
+    win.simulate_resize(size(px(560.), px(620.)));
+    win.simulate_keystrokes("ctrl-2");
+    wait_for_condition(win, |v| {
+        v.read(|a| !view.read(a).state.category_items.is_empty())
+    });
+    let saved = win.read(|a| view.read(a).state.category_items[0].clone());
+    click(win, "clip-note");
+    replace_note(win, "  项目常用回复  ");
+    for (width, theme) in [
+        (420., ipaste_gpui::theme::ThemeMode::Dark),
+        (720., ipaste_gpui::theme::ThemeMode::Light),
+    ] {
+        win.update(|_, cx| theme.apply(cx));
+        win.simulate_resize(size(px(width), px(480.)));
+        redraw(win);
+        let input = win.debug_bounds("note-input").unwrap();
+        let save = win.debug_bounds("note-save").unwrap();
+        assert!(input.left() > px(0.) && input.right() < px(width));
+        assert!(
+            save.right() <= input.right()
+                && input.bottom() < save.top()
+                && save.bottom() < px(480.)
+        );
+    }
+    win.simulate_keystrokes("enter");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &view.read(a).state;
+            !state.loading
+                && state.category_items[0].display_name.as_deref() == Some("项目常用回复")
+        })
+    });
+    redraw(win);
+    assert!(win.debug_bounds("card-note-0").is_some());
+    // GPUI reuses debug bounds between frames. Verify dismissal by reopening
+    // through the preview and checking the saved value after Escape.
+    assert!(win.debug_bounds("panel-inspector").is_some());
+    assert_eq!(
+        win.read(|a| view.read(a).state.selected_id.clone()),
+        Some(saved.id.clone())
+    );
+    click(win, "inspector-pencil");
+    replace_note(win, "不保存");
+    win.simulate_keystrokes("escape");
+    assert_eq!(
+        commands
+            .list_category_items(saved.category_id.clone())
+            .recv()
+            .unwrap()[0]
+            .display_name
+            .as_deref(),
+        Some("项目常用回复")
+    );
+    win.simulate_keystrokes("ctrl-b ctrl-1");
+    wait_for_condition(win, |v| v.read(|a| !view.read(a).state.loading));
+    win.simulate_keystrokes("ctrl-f");
+    win.simulate_input("项目常用回复");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &view.read(a).state;
+            !state.loading
+                && !state.fallback_groups.is_empty()
+                && state.row_id(0) == Some(saved.id.as_str())
+        })
+    });
+    win.simulate_keystrokes("f2");
+    replace_note(win, "项目常用回复二");
+    click(win, "note-save");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &view.read(a).state;
+            !state.loading
+                && state
+                    .snapshot_at(0)
+                    .and_then(|item| item.display_name.as_deref())
+                    == Some("项目常用回复二")
+        })
+    });
+    let copies = commands
+        .list_category_items(saved.category_id)
+        .recv()
+        .unwrap();
+    assert_eq!(copies[0].text, saved.text);
+    assert_eq!(copies[0].display_name.as_deref(), Some("项目常用回复二"));
+    assert_eq!(commands.snapshot().recv().unwrap().page, before.page);
+    assert!(!events
+        .drain()
+        .iter()
+        .any(|event| matches!(event, ipaste_core::events::AppEvent::PasteCompleted { .. })));
+}
+
+#[gpui::test]
+fn clip_note_retries_invalid_input_and_clears_without_deleting_history(cx: &mut TestAppContext) {
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let mut before = commands.snapshot().recv().unwrap().page;
+    let (view, win) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    wait_for_condition(win, |v| v.read(|a| !view.read(a).state.loading));
+    win.simulate_resize(size(px(420.), px(480.)));
+    win.simulate_keystrokes("f2");
+    replace_note(win, &"长".repeat(81));
+    click(win, "note-save");
+    wait_for_condition(win, |v| v.debug_bounds("note-error").is_some());
+    assert_eq!(commands.snapshot().recv().unwrap().page, before);
+    replace_note(win, "");
+    win.simulate_keystrokes("delete backspace enter");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &view.read(a).state;
+            !state.loading && state.page.clips[0].display_name.is_none()
+        })
+    });
+    before.clips[0].display_name = None;
+    assert_eq!(commands.snapshot().recv().unwrap().page, before);
+    click(win, "clip-note");
+    win.simulate_input("新备注");
+    win.simulate_keystrokes("enter");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &view.read(a).state;
+            !state.loading && state.page.clips[0].display_name.as_deref() == Some("新备注")
+        })
+    });
+}
+
 #[gpui::test]
 fn category_save_new_and_remove_only_the_snapshot(cx: &mut TestAppContext) {
     cx.update(ipaste_gpui::bind_keys);
@@ -285,6 +440,8 @@ fn category_rail_scrolls_to_long_active_tab_beyond_eight(cx: &mut TestAppContext
             assert!(send.left() >= px(0.) && send.right() <= pin.left());
             assert!(pin.left() >= px(0.) && pin.right() <= px(width));
             let save = vcx.debug_bounds("category-save").unwrap();
+            let note = vcx.debug_bounds("clip-note").unwrap();
+            assert!(note.left() >= px(0.) && note.right() <= save.left());
             let manage = vcx.debug_bounds("category-manage").unwrap();
             assert!(save.right() <= manage.left() && manage.right() <= px(width));
         }
