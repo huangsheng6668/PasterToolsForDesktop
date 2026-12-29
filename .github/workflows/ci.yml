@@ -136,7 +136,13 @@ jobs:
 
       - name: Rust tests (workspace)
         shell: bash
-        run: cargo test --locked --workspace
+        run: |
+          # The updater rejects symlink ancestors. macOS aliases /var to /private/var.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+            export TMPDIR
+          fi
+          cargo test --locked --workspace
 
       - name: Link Manga-OCR sidecar with the production ONNX backend
         shell: bash
