@@ -123,7 +123,13 @@ def main():
     import shutil
 
     vocab_path = out_dir / "vocab.txt"
-    shutil.copyfile(pathlib.Path(args.src) / "vocab.txt", vocab_path)
+    source_vocab = pathlib.Path(args.src) / "vocab.txt"
+    if not source_vocab.is_file():
+        from huggingface_hub import hf_hub_download
+        source_vocab = pathlib.Path(hf_hub_download(repo_id=args.src, filename="vocab.txt"))
+    if source_vocab.read_text(encoding="utf-8").splitlines() != vocab:
+        raise ValueError("The vocabulary does not match the loaded tokenizer")
+    shutil.copyfile(source_vocab, vocab_path)
 
     meta = {
         "encoder": {"file": "encoder.onnx", "bytes": enc_path.stat().st_size, "sha256": sha256(enc_path)},

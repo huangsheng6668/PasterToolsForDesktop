@@ -212,9 +212,9 @@ production-real either way; only `baseUrl` changes.
 
 ## 4. Publishing procedure
 
-Automated path: `.github/workflows/publish-ocr-assets.yml` (workflow_dispatch,
-plus push to main touching `scripts/ocr-models/**`) runs this whole procedure
-with **zero secrets** — hosting is GitHub Pages, publishing is GITHUB_TOKEN.
+Pushes to main that touch the OCR pipeline validate the export and manifests.
+Run `.github/workflows/publish-ocr-assets.yml` manually to publish the models.
+The workflow uses GITHUB_TOKEN and does not mark model releases as the latest app release.
 Manual equivalent below. **Never delete the v1 assets**
 (`ipaste-ocr-windows-v1` release and old R2 `ipaste-ocr-*` objects) — rollback
 depends on them.

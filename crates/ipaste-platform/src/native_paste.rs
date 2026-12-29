@@ -93,9 +93,11 @@ impl PastePort for NativePastePort {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
+    #[cfg(any(windows, target_os = "macos", test))]
     Ours,
     Target,
     Other,
+    #[cfg(any(windows, target_os = "macos", test))]
     Transition,
 }
 
@@ -107,7 +109,10 @@ fn deliver(
     send: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     // Never steal focus from a third application, even during a slow clipboard write.
+    #[cfg(any(windows, target_os = "macos", test))]
     let mut activate = Some(restore);
+    #[cfg(not(any(windows, target_os = "macos", test)))]
+    let _ = restore;
     for _ in 0..25 {
         let current = focus();
         if !still_current() {
@@ -119,12 +124,14 @@ fn deliver(
             // it with Paste or synthesize a release for the user's own Ctrl.
             _ if modifiers_held() => {}
             _ if !still_current() => return Err("面板或剪贴板已变化，未自动粘贴".into()),
+            #[cfg(any(windows, target_os = "macos", test))]
             Focus::Ours => {
                 if let Some(restore) = activate.take() {
                     restore()
                 }
             }
             Focus::Target => return send(),
+            #[cfg(any(windows, target_os = "macos", test))]
             Focus::Transition => {}
         }
         thread::sleep(Duration::from_millis(10));

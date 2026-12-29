@@ -12,7 +12,7 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/tray-icon.png
 
 /// 固定 Windows 托盘图标 GUID，确保跨版本覆盖升级后保留用户任务栏固定状态。
 #[cfg(target_os = "windows")]
-const WINDOWS_TRAY_GUID: u128 = 0x7a9e_4b21_8c34_4d1f_9b6a_11f2_0e3c_8a41;
+const WINDOWS_TRAY_GUID: u128 = 0x607c_50ad_9825_46a8_bf4e_a2e5_9e1a_27f9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -85,20 +85,16 @@ impl NativeTrayHost {
         ])
         .map_err(|e| AppError::internal(format!("构建系统托盘菜单失败：{e}")))?;
 
-        let mut builder = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .with_tooltip("PasterToolsForDesktop")
             .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false);
 
         #[cfg(target_os = "macos")]
-        {
-            builder = builder.with_icon_as_template(true);
-        }
+        let builder = builder.with_icon_as_template(true);
         #[cfg(target_os = "windows")]
-        {
-            builder = builder.with_guid(WINDOWS_TRAY_GUID);
-        }
+        let builder = builder.with_guid(WINDOWS_TRAY_GUID);
 
         let sender = std::sync::Arc::new(send);
         let menu_sender = sender.clone();

@@ -173,7 +173,7 @@ impl LaunchOptions {
     }
 
     pub fn usage() -> &'static str {
-        "Usage: ipaste-gpui [--background] [--data-dir <isolated_dir>] [--seed-demo] [--popup] [--frameless] [--layout top|side] [--window main|settings|viewer|lan-sync|update] [--bench-ready-exit | --bench-offscreen [(--reopen | --reopen-count N) [--reuse] | --interactions]]"
+        "Usage: PasterToolsForDesktop [--background] [--data-dir <isolated_dir>] [--seed-demo] [--popup] [--frameless] [--layout top|side] [--window main|settings|viewer|lan-sync|update] [--bench-ready-exit | --bench-offscreen [(--reopen | --reopen-count N) [--reuse] | --interactions]]"
     }
 }
 

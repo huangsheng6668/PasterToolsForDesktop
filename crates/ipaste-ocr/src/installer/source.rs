@@ -23,9 +23,9 @@ use crate::installer::manifest::{
 use crate::installer::paths::{ensure_target_within_root, validate_relative_path};
 use crate::installer::{install_with_cache, InstalledModel, ModelArtifactFetcher};
 
-/// GitHub Release 兜底清单源：tag 必须与模型发布流程创建的 `ipaste-ocr-windows-v2` 一致。
-pub const PADDLE_GITHUB_RELEASE_BASE_URL: &str =
-    "https://github.com/huangsheng6668/iPaste/releases/download/ipaste-ocr-windows-v2/";
+/// 内置清单固定上游提交、文件长度与 SHA-256。这个标识不会发起网络请求。
+const BUNDLED_SOURCE: &str = "bundled://paddle/";
+const MODEL_BASE: &str = "https://raw.githubusercontent.com/zibo-chen/rust-paddle-ocr/2d0a7e582b955cc6627091765560a78776bcce5c/models/";
 /// 原生清单的目标平台标识（`validate_model_manifest` 只接受这一拼写）。
 pub const PADDLE_TARGET: &str = "windows-x86_64";
 /// 线上清单声明的平台字符串，与 `PADDLE_TARGET` 拼写不同，由适配层映射。
@@ -106,7 +106,7 @@ pub fn manifest_url_for_base(base_url: &str, mode: OcrMode) -> String {
     )
 }
 
-/// 清单源列表：extra 在前、GitHub 兜底在最后，跳过空白项并按完整 URL 去重。
+/// 清单源列表：extra 在前、内置清单兜底，跳过空白项并按完整 URL 去重。
 pub fn manifest_sources(extra_base_urls: &[String], mode: OcrMode) -> Vec<String> {
     let mut urls = Vec::new();
     for base_url in extra_base_urls {
@@ -115,15 +115,23 @@ pub fn manifest_sources(extra_base_urls: &[String], mode: OcrMode) -> Vec<String
         }
         push_unique(&mut urls, manifest_url_for_base(base_url, mode));
     }
-    push_unique(
-        &mut urls,
-        manifest_url_for_base(PADDLE_GITHUB_RELEASE_BASE_URL, mode),
-    );
+    push_unique(&mut urls, manifest_url_for_base(BUNDLED_SOURCE, mode));
     urls
 }
 
 /// 模型文件下载地址：base 去掉所有结尾 `/` 后接 `/` 与线上清单的 `path`。
 pub fn file_download_url(base_url: &str, relative_path: &str) -> String {
+    if base_url == MODEL_BASE {
+        let source = match relative_path {
+            "paddle/fast/det.mnn" => "PP-OCRv5_mobile_det_fp16.mnn",
+            "paddle/fast/rec.mnn" => "PP-OCRv5_mobile_rec_fp16.mnn",
+            "paddle/best/det.mnn" => "PP-OCRv5_mobile_det.mnn",
+            "paddle/best/rec.mnn" => "PP-OCRv5_mobile_rec.mnn",
+            path if path.ends_with("/ppocr_keys_v5.txt") => PADDLE_CHARSET_FILE,
+            _ => relative_path,
+        };
+        return format!("{MODEL_BASE}{source}");
+    }
     format!("{}/{relative_path}", base_url.trim_end_matches('/'))
 }
 
@@ -367,6 +375,15 @@ impl HttpFetcher {
         expected_mode: OcrMode,
     ) -> Result<ModelManifest, InstallError> {
         check_cancelled(&self.cancel)?;
+        if url == manifest_url_for_base(BUNDLED_SOURCE, expected_mode) {
+            let json = match expected_mode {
+                OcrMode::Fast => include_str!("paddle-fast.json"),
+                OcrMode::Best => include_str!("paddle-best.json"),
+            };
+            let published = serde_json::from_str(json)
+                .map_err(|e| InstallError::DownloadFailed(format!("无法解析内置清单：{e}")))?;
+            return published_manifest_to_model_manifest(&published, expected_mode);
+        }
         if !url.trim().starts_with("https://") {
             return Err(InstallError::InsecureUrl);
         }
@@ -777,24 +794,41 @@ mod tests {
         assert_eq!(sources.len(), 2);
         assert!(sources[0].starts_with(&extra));
         assert!(sources[0].ends_with("ipaste-ocr-windows-x64-fast.json"));
-        assert!(sources[1].starts_with(PADDLE_GITHUB_RELEASE_BASE_URL));
+        assert!(sources[1].starts_with(BUNDLED_SOURCE));
         assert!(sources[1].ends_with("ipaste-ocr-windows-x64-fast.json"));
 
         // 与兜底源相同的 extra、空 extra 都不重复计入
         let duplicated = manifest_sources(
-            &[PADDLE_GITHUB_RELEASE_BASE_URL.to_string(), "  ".to_string()],
+            &[BUNDLED_SOURCE.to_string(), "  ".to_string()],
             OcrMode::Fast,
         );
         assert_eq!(duplicated.len(), 1);
         assert_eq!(
             duplicated[0],
-            format!("{PADDLE_GITHUB_RELEASE_BASE_URL}ipaste-ocr-windows-x64-best.json")
-                .replace("best", "fast")
+            format!("{BUNDLED_SOURCE}ipaste-ocr-windows-x64-best.json").replace("best", "fast")
         );
         assert_eq!(manifest_sources(&[], OcrMode::Best).len(), 1);
         assert!(
             manifest_sources(&[], OcrMode::Best)[0].ends_with("ipaste-ocr-windows-x64-best.json")
         );
+    }
+
+    #[test]
+    fn bundled_models_use_pinned_upstream_files() {
+        let http = fixture_http(HashMap::new());
+        for mode in [OcrMode::Fast, OcrMode::Best] {
+            let sources = manifest_sources(&[], mode);
+            let manifest = http.fetch_manifest(&sources[0], mode).unwrap();
+            assert_eq!(manifest.base_url, MODEL_BASE);
+            assert_eq!(manifest.files.len(), 3);
+            for file in manifest.files {
+                let url = file_download_url(&manifest.base_url, &file.relative_path);
+                assert!(url.starts_with(MODEL_BASE));
+                assert!(!url.contains("/paddle/"));
+                let fp16 = mode == OcrMode::Fast && file.name.ends_with(".mnn");
+                assert_eq!(url.ends_with("_fp16.mnn"), fp16);
+            }
+        }
     }
 
     #[test]

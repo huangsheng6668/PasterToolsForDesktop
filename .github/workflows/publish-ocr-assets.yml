@@ -21,12 +21,14 @@ on:
       - ".github/workflows/publish-ocr-assets.yml"
 
 permissions:
-  contents: write
-  pages: write
+  contents: read
 
 jobs:
   publish:
-    name: Publish OCR assets
+    name: Validate OCR assets
+    permissions:
+      contents: write
+      pages: write
     runs-on: ubuntu-latest
     env:
       STAGING: ocr-spike/staging
@@ -38,6 +40,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: ${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -53,7 +57,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install transformers onnx
+          pip install "transformers>=4.48,<5" onnx fugashi unidic-lite
           python scripts/ocr-models/export-mocr-onnx.py \
             --src kha-white/manga-ocr-base --out "$STAGING/mocr-export"
 
@@ -76,6 +80,7 @@ jobs:
             --out "$STAGING/manifests/ipaste-ocr-mocr-v1.json"
 
       - name: Publish assets branch for GitHub Pages
+        if: github.event_name == 'workflow_dispatch'
         run: |
           # orphan 分支整树重写：资产由 sha256 钉死，无需历史
           git config user.name "github-actions[bot]"
@@ -98,6 +103,7 @@ jobs:
           git push --force origin "$ASSETS_BRANCH"
 
       - name: Ensure GitHub Pages enabled (idempotent)
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -122,6 +128,7 @@ jobs:
           fi
 
       - name: Create or refresh GitHub release (manifest fallback + archival copies)
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -135,13 +142,14 @@ jobs:
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$DIST"/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" "$DIST"/* \
+            gh release create "$RELEASE_TAG" --latest=false "$DIST"/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "PasterToolsForDesktop OCR engine assets v2 (paddle)" \
               --notes "PP-OCRv5 mobile MNN models (fast=fp16, best=fp32) + charset + installer v2 manifests. Source: rust-paddle-ocr @ 2d0a7e5, Apache-2.0; models: PaddleOCR, Apache-2.0. Manifest baseUrl points at GitHub Pages; flattened model copies here are archival."
           fi
 
       - name: Create or refresh mocr GitHub release (manifest fallback + full archival)
+        if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -153,13 +161,14 @@ jobs:
           if gh release view "$MOCR_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$MOCR_RELEASE_TAG" "$DIST"/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$MOCR_RELEASE_TAG" "$DIST"/* \
+            gh release create "$MOCR_RELEASE_TAG" --latest=false "$DIST"/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "PasterToolsForDesktop Manga-OCR model assets v1 (onnx)" \
               --notes "manga-ocr-base (kha-white, Apache-2.0) exported to split ONNX graphs (ViT encoder + 2-layer BERT decoder, greedy decoding; verified to match the official beam search output) plus vocab.txt and the mocr installer manifest. encoder/decoder exceed the GitHub Pages 100MB per-file limit, so the manifest points them at flattened assets in this release; vocab.txt is served from Pages. Consumed by the bundled mocr_engine sidecar — no Python required."
           fi
 
       - name: Verify published assets (Pages builds may lag; retry)
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -e
           fetch() { curl -fsSL --retry 20 --retry-delay 10 --retry-all-errors "$1"; }

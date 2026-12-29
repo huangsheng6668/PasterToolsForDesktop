@@ -75,6 +75,6 @@ cargo run --locked -p ipaste-gpui --bin PasterToolsForDesktop -- --preview --see
 
 ## 来源与许可
 
-本项目基于 [iPaste](https://github.com/iPaste-app/iPaste) 和 [huangsheng6668/iPaste](https://github.com/huangsheng6668/iPaste) 的开发成果，独立维护原生桌面界面、安装包和更新通道。部分内部 Rust 包沿用原有名称。Windows 本地 OCR 模型目前仍使用旧仓库的固定版本资源。
+本项目基于 [iPaste](https://github.com/iPaste-app/iPaste) 和 [huangsheng6668/iPaste](https://github.com/huangsheng6668/iPaste) 的开发成果，独立维护原生桌面界面、安装包和更新通道。部分内部 Rust 包沿用原有名称。Windows 本地 OCR 内置模型清单，按需从 [rust-paddle-ocr](https://github.com/zibo-chen/rust-paddle-ocr/tree/2d0a7e582b955cc6627091765560a78776bcce5c/models) 的固定提交下载，并校验文件大小和 SHA-256。
 
 按 [Apache License 2.0](LICENSE) 分发。原作者与修改说明见 [NOTICE](NOTICE)。

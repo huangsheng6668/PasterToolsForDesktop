@@ -370,7 +370,7 @@ pub fn capture_error_reason_of(err: &AppError) -> Option<&'static str> {
 }
 
 /// 运行时额外的模型清单源：环境变量 `IPASTE_OCR_R2_BASE_URL`（自托管 R2/CDN 地址），
-/// 未设置或空白时为空，随后由 `manifest_sources` 追加 GitHub 兜底源。
+/// 未设置或空白时为空，随后由 `manifest_sources` 追加内置清单。
 pub fn env_ipaste_ocr_r2_base_urls() -> Vec<String> {
     match std::env::var("IPASTE_OCR_R2_BASE_URL") {
         Ok(value) if !value.trim().is_empty() => vec![value.trim().to_string()],

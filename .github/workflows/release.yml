@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -68,7 +69,20 @@ jobs:
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
             [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]] || exit 1
-            [[ "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" == "$GITHUB_SHA" ]] || exit 1
+            previous="$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)"
+            if [[ "$previous" != "$GITHUB_SHA" ]]; then
+              # A corrected build may supersede an unpublished draft from this branch only.
+              [[ "${{ steps.meta.outputs.offline }}" == true && "$previous" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_SHA" --jq .status)" == ahead ]]
+              [[ -z "$(git ls-remote origin "refs/tags/$tag")" ]]
+              # Previous jobs must finish uploading before the draft can be reused.
+              while true; do
+                pending="$(gh run list --workflow release.yml --commit "$previous" --json status --jq '.[] | select(.status != "completed") | .status')"
+                [[ -n "$pending" ]] || break
+                sleep 30
+              done
+              gh release edit "$tag" --target "$GITHUB_SHA" --notes-file "$notes_file"
+            fi
           else
             gh release create "$tag" \
               --target "${{ github.sha }}" \
