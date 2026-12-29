@@ -1,0 +1,2121 @@
+//! GPUI 设置窗口壳（196px 图标侧栏 + 2px 青绿脊线 + 全页签实时交互与持久化；脱敏 `AppSettings`，绝不渲染明文凭据）。
+
+mod writes;
+use writes::{PatchFeedback, Writes};
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, Render, Subscription, Window,
+};
+use ipaste_core::model::{
+    default_openai_ocr_prompts, AppSettings, CloudOcrPromptMessage, CloudOcrSettings,
+    CloudSettings, CoreSnapshot, Language, OcrEngine, OcrMode, OpenaiOcrProfile, PanelLayout,
+    PanelOpenBehavior, SettingsPatch,
+};
+use ipaste_core::util::{
+    clean_append_copy_timeout_minutes, clean_ocr_language_preference, clean_retention_days,
+    clean_shortcut_portable, APPEND_COPY_TIMEOUT_MAX_MINUTES, APPEND_COPY_TIMEOUT_MIN_MINUTES,
+    DEFAULT_APPEND_COPY_TIMEOUT_MINUTES, DEFAULT_OCR_SHORTCUT, DEFAULT_RETENTION_DAYS,
+    DEFAULT_SHORTCUT, MASKED_SECRET_SENTINEL, RETENTION_MAX_DAYS, RETENTION_MIN_DAYS,
+};
+use ipaste_platform::native_hotkey::shortcuts_conflict;
+use ipaste_platform::permissions::{PermissionKind, PermissionSnapshot};
+use ipaste_updater::service::UpdaterState;
+
+use crate::app::open_update_dialog_window_with_hook;
+use crate::assets::icon;
+use crate::i18n::strings_for;
+use crate::services::AppCommands;
+use crate::text_input::{TextInputEvent, TextInputWindow};
+use crate::theme::{mono_font_family, ui_font_family, ThemeMode, CONTROL_RADIUS, SPINE_WIDTH};
+use crate::views::settings::about::render_about_section;
+use crate::views::settings::cloud_sync::render_cloud_sync_section;
+use crate::views::settings::data::{render_data_section, DataAction, DataFormView, StorageStats};
+use crate::views::settings::general::{render_general_section, GeneralAction, LoginItem};
+use crate::views::settings::ocr::{
+    reduce_model_install, render_ocr_section, ModelInstallEffect, ModelInstallEvent,
+    ModelInstallFocusHandles, ModelInstallState, OcrAction, OcrField, OcrFormView,
+    OcrPromptRowView,
+};
+use crate::views::settings::permissions::{render_permissions_section, PermissionsAction};
+use crate::views::settings::shortcuts::{
+    format_recorded_keystroke, render_shortcuts_section, ShortcutTarget, ShortcutsAction,
+    ShortcutsView,
+};
+use crate::windows::update_dialog::BeforeInstallHook;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    General,
+    Shortcuts,
+    Data,
+    Permissions,
+    Ocr,
+    CloudSync,
+    About,
+}
+
+pub struct OcrPromptEntry {
+    pub role: String,
+    pub input: Entity<TextInputWindow>,
+}
+
+pub struct SettingsWindow {
+    pub active_section: SettingsSection,
+    pub login_item: LoginItem,
+    pub settings: AppSettings,
+    pub accessibility_granted: bool,
+    pub screen_recording_granted: bool,
+    pub release_channel: String,
+    pub updater_state: UpdaterState,
+    pub panel_shortcut_draft: String,
+    pub ocr_shortcut_draft: String,
+    pub recording_target: Option<ShortcutTarget>,
+    pub ocr_language: String,
+    pub storage_stats: StorageStats,
+    pub selected_ocr_profile_id: Option<String>,
+    pub retention_input: Entity<TextInputWindow>,
+    pub timeout_input: Entity<TextInputWindow>,
+    pub ocr_name_input: Entity<TextInputWindow>,
+    pub ocr_base_url_input: Entity<TextInputWindow>,
+    pub ocr_model_input: Entity<TextInputWindow>,
+    pub ocr_api_key_input: Entity<TextInputWindow>,
+    pub ocr_prompt_rows: Vec<OcrPromptEntry>,
+    pub shortcuts_feedback: Option<(bool, String)>,
+    pub data_feedback: Option<(bool, String)>,
+    pub permissions_feedback: Option<(bool, String)>,
+    pub ocr_feedback: Option<(bool, String)>,
+    pub bootstrap_loaded: bool,
+    /// 本地识别模型卡片的安装状态机（进入 OCR 分区时刷新）。
+    pub model_install_state: ModelInstallState,
+    /// 最近一次加载的模型状态，用于取消删除确认时无需重查。
+    model_status_cache: Option<ipaste_ocr::installer::source::OcrModelStatus>,
+    /// 旧渲染帧、异步回执和进度只允许作用于发起它们的那一轮操作。
+    model_generation: u64,
+    model_cancel: Option<Arc<AtomicBool>>,
+    /// 模型卡片控件焦点句柄。
+    model_focus: ModelInstallFocusHandles,
+    writes: Writes<AppSettings, SettingsPatch>,
+    language_writes: Writes<String, String>,
+    pub general_feedback: Option<(bool, String)>,
+    general_feedback_seq: u64,
+    profile_editor: u64,
+    saving_profile: Option<u64>,
+    loaded_key_revision: Option<u64>,
+    initial_prompt_stamp: Vec<(gpui::EntityId, u64, String)>,
+    permission_poll: Option<gpui::Task<()>>,
+    data_feedback_seq: u64,
+    ocr_feedback_seq: u64,
+    shortcuts_feedback_seq: u64,
+    focus_handle: FocusHandle,
+    commands: Option<AppCommands>,
+    before_install_hook: Option<BeforeInstallHook>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        self.stop_model_download();
+        if self.recording_target.take().is_some() {
+            if let Some(ref cmds) = self.commands {
+                std::mem::drop(cmds.set_hotkeys_enabled(true));
+            }
+        }
+    }
+}
+
+impl SettingsWindow {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+        let settings = default_masked_settings();
+
+        let retention_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("30");
+            input.set_text(&settings.retention_days.to_string(), cx);
+            input
+        });
+        let timeout_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("10");
+            input.set_text(&settings.append_copy_timeout_minutes.to_string(), cx);
+            input
+        });
+        let ocr_name_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("OpenAI / DeepSeek / Ollama");
+            input
+        });
+        let ocr_base_url_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("https://api.openai.com/v1");
+            input
+        });
+        let ocr_model_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("gpt-4o-mini");
+            input
+        });
+        let ocr_api_key_input = cx.new(|cx| {
+            let mut input = TextInputWindow::new_embedded(window, cx);
+            input.set_placeholder("sk-...");
+            input.set_masked(true);
+            input.set_clear_sentinel_on_focus(true);
+            input
+        });
+        let ocr_prompt_rows = build_prompt_entries(&settings.cloud_ocr.custom_prompts, cx);
+
+        let sub_ret = cx.subscribe_in(
+            &retention_input,
+            window,
+            |this, _entity, event: &TextInputEvent, window, cx| {
+                if matches!(event, TextInputEvent::Submitted(_)) {
+                    this.handle_data_action(DataAction::ApplyCustomRetention, window, cx);
+                }
+            },
+        );
+        let sub_timeout = cx.subscribe_in(
+            &timeout_input,
+            window,
+            |this, _entity, event: &TextInputEvent, window, cx| {
+                if matches!(event, TextInputEvent::Submitted(_)) {
+                    this.handle_data_action(DataAction::ApplyCustomTimeout, window, cx);
+                }
+            },
+        );
+
+        let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() && view.recording_target.is_some() {
+                view.handle_shortcuts_action(ShortcutsAction::CancelRecording, window, cx);
+            }
+        });
+        Self {
+            active_section: SettingsSection::General,
+            login_item: LoginItem::Unavailable,
+            panel_shortcut_draft: settings.shortcut.clone(),
+            ocr_shortcut_draft: settings.ocr_shortcut.clone(),
+            recording_target: None,
+            ocr_language: "auto".to_string(),
+            storage_stats: StorageStats::default(),
+            selected_ocr_profile_id: None,
+            writes: Writes::new(settings.clone()),
+            language_writes: Writes::new("auto".into()),
+            settings,
+            accessibility_granted: cfg!(target_os = "windows"),
+            screen_recording_granted: cfg!(target_os = "windows"),
+            release_channel: "stable".to_string(),
+            updater_state: UpdaterState::Idle,
+            retention_input,
+            timeout_input,
+            ocr_name_input,
+            ocr_base_url_input,
+            ocr_model_input,
+            ocr_api_key_input,
+            initial_prompt_stamp: prompt_stamp(&ocr_prompt_rows, cx),
+            ocr_prompt_rows,
+            shortcuts_feedback: None,
+            data_feedback: None,
+            permissions_feedback: None,
+            ocr_feedback: None,
+            bootstrap_loaded: false,
+            model_install_state: ModelInstallState::Unknown,
+            model_status_cache: None,
+            model_generation: 0,
+            model_cancel: None,
+            model_focus: ModelInstallFocusHandles::new(cx),
+            general_feedback: None,
+            general_feedback_seq: 0,
+            profile_editor: 0,
+            saving_profile: None,
+            loaded_key_revision: None,
+            permission_poll: None,
+            data_feedback_seq: 0,
+            ocr_feedback_seq: 0,
+            shortcuts_feedback_seq: 0,
+            focus_handle,
+            commands: None,
+            before_install_hook: None,
+            _subscriptions: vec![sub_ret, sub_timeout, activation],
+        }
+    }
+
+    pub fn set_runtime_handles(
+        &mut self,
+        commands: Option<AppCommands>,
+        before_install_hook: Option<BeforeInstallHook>,
+    ) {
+        self.commands = commands;
+        self.before_install_hook = before_install_hook;
+    }
+
+    fn update_login_item(&mut self, requested: Option<bool>, cx: &mut Context<Self>) {
+        if self.login_item == LoginItem::Updating {
+            return;
+        }
+        let Some(commands) = &self.commands else {
+            return;
+        };
+        self.login_item = LoginItem::Updating;
+        cx.notify();
+        let task = commands.autostart(requested);
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.login_item = match outcome {
+                    Ok(Some(enabled)) => LoginItem::Enabled(enabled),
+                    Ok(None) => LoginItem::Unavailable,
+                    Err(_) => LoginItem::Failed,
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 打开设置窗后异步加载配置快照、系统权限状态，并在权限页激活时轮询刷新授权结果。
+    pub fn start_runtime_bootstrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cmds) = self.commands.clone() else {
+            return;
+        };
+
+        self.update_login_item(None, cx);
+        let snap_task = cmds.snapshot();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(snap) = snap_task.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_snapshot(snap, cx);
+                });
+            }
+        })
+        .detach();
+
+        self.sync_permission_poll(cx);
+    }
+
+    fn sync_permission_poll(&mut self, cx: &mut Context<Self>) {
+        if self.active_section != SettingsSection::Permissions {
+            self.permission_poll = None;
+            return;
+        }
+        if self.permission_poll.is_some() {
+            return;
+        }
+        let Some(commands) = self.commands.clone() else {
+            return;
+        };
+        self.permission_poll = Some(cx.spawn(async move |this, cx| loop {
+            if let Ok(snap) = commands.permission_snapshot().await {
+                if this
+                    .update(cx, |view, cx| view.apply_permission_snapshot(snap, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+        }));
+    }
+
+    pub fn apply_snapshot(&mut self, snap: CoreSnapshot, cx: &mut Context<Self>) {
+        self.storage_stats = StorageStats {
+            total_clips: snap.page.all_count,
+            text_clips: snap.page.text_count,
+            image_clips: snap.page.image_count,
+            category_count: snap.categories.len(),
+        };
+        self.bootstrap_loaded = true;
+
+        // 启动快照只初始化尚未编辑的草稿，其他项仍应加载用户的实际配置。
+        let panel_clean = self.panel_shortcut_draft == self.settings.shortcut;
+        let ocr_clean = self.ocr_shortcut_draft == self.settings.ocr_shortcut;
+        let retention_clean =
+            self.retention_input.read(cx).text() == self.settings.retention_days.to_string();
+        let timeout_clean = self.timeout_input.read(cx).text()
+            == self.settings.append_copy_timeout_minutes.to_string();
+        self.writes.bootstrap(snap.settings);
+        self.accept_settings(self.writes.current(), cx);
+        self.language_writes.bootstrap(
+            snap.ocr_language_preference
+                .unwrap_or_else(|| "auto".to_string()),
+        );
+        self.ocr_language = self.language_writes.current();
+        if panel_clean {
+            self.panel_shortcut_draft
+                .clone_from(&self.settings.shortcut);
+        }
+        if ocr_clean {
+            self.ocr_shortcut_draft
+                .clone_from(&self.settings.ocr_shortcut);
+        }
+        if retention_clean {
+            let text = self.settings.retention_days.to_string();
+            self.retention_input
+                .update(cx, |input, cx| input.set_text(&text, cx));
+        }
+        if timeout_clean {
+            let text = self.settings.append_copy_timeout_minutes.to_string();
+            self.timeout_input
+                .update(cx, |input, cx| input.set_text(&text, cx));
+        }
+        if prompt_stamp(&self.ocr_prompt_rows, cx) == self.initial_prompt_stamp {
+            self.ocr_prompt_rows =
+                build_prompt_entries(&self.settings.cloud_ocr.custom_prompts, cx);
+        }
+        if self.profile_editor == 0 && self.profile_revisions(cx) == [0; 4] {
+            self.sync_profile_from_settings(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_permission_snapshot(&mut self, snap: PermissionSnapshot, cx: &mut Context<Self>) {
+        let next_ax = snap.accessibility.is_granted();
+        let next_sr = snap.screen_recording.is_granted();
+        if self.accessibility_granted != next_ax || self.screen_recording_granted != next_sr {
+            self.accessibility_granted = next_ax;
+            self.screen_recording_granted = next_sr;
+            cx.notify();
+        }
+    }
+
+    fn sync_profile_from_settings(&mut self, cx: &mut Context<Self>) {
+        self.profile_editor = self.profile_editor.wrapping_add(1);
+
+        let preferred_id = self
+            .selected_ocr_profile_id
+            .as_deref()
+            .filter(|id| {
+                self.settings
+                    .cloud_ocr
+                    .openai_profiles
+                    .iter()
+                    .any(|p| p.id == *id)
+            })
+            .or_else(|| {
+                let active = self.settings.cloud_ocr.active_openai_profile_id.as_str();
+                (!active.is_empty()
+                    && self
+                        .settings
+                        .cloud_ocr
+                        .openai_profiles
+                        .iter()
+                        .any(|p| p.id == active))
+                .then_some(active)
+            })
+            .or_else(|| {
+                self.settings
+                    .cloud_ocr
+                    .openai_profiles
+                    .first()
+                    .map(|p| p.id.as_str())
+            })
+            .map(str::to_string);
+
+        if let Some(pid) = preferred_id {
+            self.load_profile_into_inputs(&pid, cx);
+        } else {
+            self.selected_ocr_profile_id = None;
+            self.ocr_name_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.ocr_base_url_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.ocr_model_input
+                .update(cx, |input, cx| input.set_text("", cx));
+            self.ocr_api_key_input
+                .update(cx, |input, cx| input.set_text("", cx));
+        }
+    }
+
+    fn discard_removed_profile(&mut self, revisions: [u64; 4], cx: &mut Context<Self>) {
+        self.selected_ocr_profile_id = None;
+        let now = self.profile_revisions(cx);
+        if now == revisions {
+            self.sync_profile_from_settings(cx);
+        } else {
+            // 已删除的 ID 不再能用来保存，保留仍在编辑的草稿供另存。
+            self.profile_editor = self.profile_editor.wrapping_add(1);
+            if now[3] == revisions[3] {
+                self.ocr_api_key_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+            }
+        }
+    }
+
+    fn apply_saved_profile(
+        &mut self,
+        saved: &AppSettings,
+        revisions: [u64; 4],
+        cx: &mut Context<Self>,
+    ) {
+        let profiles = &saved.cloud_ocr.openai_profiles;
+        let profile = match &self.selected_ocr_profile_id {
+            Some(id) => profiles.iter().find(|profile| &profile.id == id),
+            None => profiles.last(),
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        if !self
+            .settings
+            .cloud_ocr
+            .openai_profiles
+            .iter()
+            .any(|current| current.id == profile.id)
+        {
+            return;
+        }
+        self.selected_ocr_profile_id = Some(profile.id.clone());
+        let key = if profile.has_api_key {
+            MASKED_SECRET_SENTINEL
+        } else {
+            ""
+        };
+        let key_unchanged = self.ocr_api_key_input.read(cx).text_revision() == revisions[3];
+        for ((input, text), revision) in [
+            (&self.ocr_name_input, profile.name.as_str()),
+            (&self.ocr_base_url_input, profile.base_url.as_str()),
+            (&self.ocr_model_input, profile.model.as_str()),
+            (&self.ocr_api_key_input, key),
+        ]
+        .into_iter()
+        .zip(revisions)
+        {
+            if input.read(cx).text_revision() == revision && input.read(cx).text() != text {
+                input.update(cx, |input, cx| input.set_text(text, cx));
+            }
+        }
+        if key_unchanged {
+            self.loaded_key_revision = Some(self.ocr_api_key_input.read(cx).text_revision());
+        }
+    }
+
+    fn load_profile_into_inputs(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self
+            .settings
+            .cloud_ocr
+            .openai_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.selected_ocr_profile_id = Some(profile.id);
+        self.ocr_name_input
+            .update(cx, |input, cx| input.set_text(&profile.name, cx));
+        self.ocr_base_url_input
+            .update(cx, |input, cx| input.set_text(&profile.base_url, cx));
+        self.ocr_model_input
+            .update(cx, |input, cx| input.set_text(&profile.model, cx));
+        let key_display = if profile.has_api_key || !profile.api_key.is_empty() {
+            MASKED_SECRET_SENTINEL
+        } else {
+            ""
+        };
+        self.ocr_api_key_input
+            .update(cx, |input, cx| input.set_text(key_display, cx));
+        self.loaded_key_revision = Some(self.ocr_api_key_input.read(cx).text_revision());
+    }
+
+    pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.active_section == SettingsSection::Shortcuts
+            && section != SettingsSection::Shortcuts
+            && self.recording_target.take().is_some()
+        {
+            if let Some(ref cmds) = self.commands {
+                std::mem::drop(cmds.set_hotkeys_enabled(true));
+            }
+        }
+        if section != SettingsSection::Ocr
+            && self.model_install_state == ModelInstallState::ConfirmRemove
+        {
+            self.cancel_model_confirm(cx);
+        }
+        self.active_section = section;
+        self.sync_permission_poll(cx);
+        if section == SettingsSection::Ocr {
+            self.on_model_event(ModelInstallEvent::SectionEntered, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_updater_state(&mut self, state: UpdaterState, cx: &mut Context<Self>) {
+        self.updater_state = state;
+        cx.notify();
+    }
+
+    fn accept_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+        let mode_changed = self.settings.ocr_mode != settings.ocr_mode;
+        self.settings = settings;
+        if mode_changed {
+            self.reset_model_card(cx);
+        }
+    }
+
+    fn stop_model_download(&mut self) {
+        if let Some(cancel) = self.model_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn reset_model_card(&mut self, cx: &mut Context<Self>) {
+        self.stop_model_download();
+        self.model_generation = self.model_generation.wrapping_add(1);
+        self.model_status_cache = None;
+        self.model_install_state = ModelInstallState::Unknown;
+        if self.active_section == SettingsSection::Ocr {
+            self.on_model_event(ModelInstallEvent::SectionEntered, cx);
+        }
+        cx.notify();
+    }
+
+    /// 测试接缝：直接注入模型卡片状态并重绘（生产路径走 `SectionEntered`）。
+    pub fn set_model_install_state(&mut self, state: ModelInstallState, cx: &mut Context<Self>) {
+        self.stop_model_download();
+        self.model_generation = self.model_generation.wrapping_add(1);
+        self.model_status_cache = match &state {
+            ModelInstallState::Ready(status) => Some(status.clone()),
+            _ => None,
+        };
+        self.model_install_state = state;
+        cx.notify();
+    }
+
+    fn on_model_event(&mut self, event: ModelInstallEvent, cx: &mut Context<Self>) {
+        let before = std::mem::discriminant(&self.model_install_state);
+        let effect = reduce_model_install(&mut self.model_install_state, event);
+        if let ModelInstallState::Ready(status) = &self.model_install_state {
+            self.model_status_cache = Some(status.clone());
+        }
+        // 取消仍等待同一下载任务结束，不能让它的完成回执失效。
+        if before != std::mem::discriminant(&self.model_install_state)
+            && effect != Some(ModelInstallEffect::CancelInstall)
+        {
+            self.model_generation = self.model_generation.wrapping_add(1);
+        }
+        if let Some(effect) = effect {
+            self.run_model_effect(effect, cx);
+        }
+        cx.notify();
+    }
+
+    fn run_model_effect(&mut self, effect: ModelInstallEffect, cx: &mut Context<Self>) {
+        let Some(cmds) = self.commands.clone() else {
+            return;
+        };
+        let mode = self.settings.ocr_mode;
+        let generation = self.model_generation;
+        match effect {
+            ModelInstallEffect::LoadStatus => {
+                self.model_install_state = ModelInstallState::Loading;
+                let task = cmds.ocr_model_status(mode);
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.model_generation != generation || view.settings.ocr_mode != mode {
+                            return;
+                        }
+                        let event = match result {
+                            Ok(status) => ModelInstallEvent::StatusLoaded(status),
+                            Err(err) => ModelInstallEvent::Failed(err.to_string()),
+                        };
+                        view.on_model_event(event, cx);
+                    });
+                })
+                .detach();
+            }
+            ModelInstallEffect::StartInstall => {
+                let progress = Arc::new(Mutex::new((0_u64, 0_u64)));
+                let sink = Arc::clone(&progress);
+                let on_progress = Arc::new(move |read: u64, total: u64| {
+                    if let Ok(mut guard) = sink.lock() {
+                        *guard = (read, total);
+                    }
+                });
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.model_cancel = Some(Arc::clone(&cancel));
+                let task = cmds.install_ocr_models_cancellable(mode, on_progress, cancel);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.model_generation != generation || view.settings.ocr_mode != mode {
+                            return;
+                        }
+                        view.model_cancel = None;
+                        match outcome {
+                            Ok(_) => view.on_model_event(ModelInstallEvent::Succeeded, cx),
+                            Err(err)
+                                if view
+                                    .model_status_cache
+                                    .as_ref()
+                                    .is_some_and(|s| s.installed)
+                                    && view.model_install_state
+                                        != ModelInstallState::Cancelling =>
+                            {
+                                view.ocr_feedback = Some((false, err.to_string()));
+                                view.reset_model_card(cx);
+                            }
+                            Err(err) => {
+                                view.on_model_event(ModelInstallEvent::Failed(err.to_string()), cx)
+                            }
+                        }
+                    });
+                })
+                .detach();
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let Ok((read, total)) = progress.lock().map(|guard| *guard) else {
+                        break;
+                    };
+                    let keep = this.update(cx, |view, cx| {
+                        if view.model_generation != generation {
+                            return false;
+                        }
+                        let ModelInstallState::Installing {
+                            downloaded,
+                            total: previous,
+                        } = view.model_install_state
+                        else {
+                            return false;
+                        };
+                        if (downloaded, previous) != (read, total) {
+                            view.on_model_event(ModelInstallEvent::Progress(read, total), cx);
+                        }
+                        true
+                    });
+                    if !matches!(keep, Ok(true)) {
+                        break;
+                    }
+                })
+                .detach();
+            }
+            ModelInstallEffect::StartRemove => {
+                let task = cmds.remove_ocr_models(mode);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.model_generation != generation || view.settings.ocr_mode != mode {
+                            return;
+                        }
+                        match outcome {
+                            Ok(()) => view.on_model_event(ModelInstallEvent::Removed, cx),
+                            Err(err) => {
+                                view.ocr_feedback = Some((false, err.to_string()));
+                                view.reset_model_card(cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            ModelInstallEffect::CancelInstall => self.stop_model_download(),
+        }
+    }
+
+    fn cancel_model_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(status) = self
+            .model_status_cache
+            .as_ref()
+            .filter(|s| s.mode == self.settings.ocr_mode)
+        {
+            self.model_generation = self.model_generation.wrapping_add(1);
+            self.model_install_state = ModelInstallState::Ready(status.clone());
+            cx.notify();
+        } else {
+            self.reset_model_card(cx);
+        }
+    }
+
+    fn is_zh(&self) -> bool {
+        matches!(self.settings.language, Language::System | Language::ZhCn)
+    }
+
+    pub fn handle_data_action(
+        &mut self,
+        action: DataAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zh = self.is_zh();
+        match action {
+            DataAction::SetRetentionDays(days) => {
+                self.persist_retention_days(days, cx);
+            }
+            DataAction::ApplyCustomRetention => {
+                let raw = self.retention_input.read(cx).text().trim().to_string();
+                match raw
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|v| clean_retention_days(v).ok())
+                {
+                    Some(days) => self.persist_retention_days(days, cx),
+                    None => {
+                        self.data_feedback_seq = self.data_feedback_seq.wrapping_add(1);
+                        self.data_feedback = Some((
+                            false,
+                            if zh {
+                                format!(
+                                    "请输入 {RETENTION_MIN_DAYS} 到 {RETENTION_MAX_DAYS} 之间的整数天数"
+                                )
+                            } else {
+                                format!(
+                                    "Enter an integer between {RETENTION_MIN_DAYS} and {RETENTION_MAX_DAYS} days"
+                                )
+                            },
+                        ));
+                        cx.notify();
+                    }
+                }
+            }
+            DataAction::SetAppendTimeout(mins) => {
+                self.persist_append_timeout(mins, cx);
+            }
+            DataAction::ApplyCustomTimeout => {
+                let raw = self.timeout_input.read(cx).text().trim().to_string();
+                match raw
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|v| clean_append_copy_timeout_minutes(v).ok())
+                {
+                    Some(mins) => self.persist_append_timeout(mins, cx),
+                    None => {
+                        self.data_feedback_seq = self.data_feedback_seq.wrapping_add(1);
+                        self.data_feedback = Some((
+                            false,
+                            if zh {
+                                format!(
+                                    "请输入 {APPEND_COPY_TIMEOUT_MIN_MINUTES} 到 {APPEND_COPY_TIMEOUT_MAX_MINUTES} 之间的整数分钟"
+                                )
+                            } else {
+                                format!(
+                                    "Enter an integer between {APPEND_COPY_TIMEOUT_MIN_MINUTES} and {APPEND_COPY_TIMEOUT_MAX_MINUTES} min"
+                                )
+                            },
+                        ));
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_retention_days(&mut self, days: i64, cx: &mut Context<Self>) {
+        let zh = self.is_zh();
+        self.data_feedback_seq = self.data_feedback_seq.wrapping_add(1);
+        let seq = self.data_feedback_seq;
+        let days = match clean_retention_days(days) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.data_feedback = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        let text = days.to_string();
+        self.retention_input
+            .update(cx, |input, cx| input.set_text(&text, cx));
+        let ok_msg = if zh {
+            format!("已保存：历史保留 {days} 天")
+        } else {
+            format!("Saved: retain history for {days} days")
+        };
+
+        self.persist_patch(
+            SettingsPatch {
+                retention_days: Some(days),
+                ..Default::default()
+            },
+            PatchFeedback::Data(seq, ok_msg),
+            cx,
+        );
+    }
+
+    fn persist_append_timeout(&mut self, mins: i64, cx: &mut Context<Self>) {
+        let zh = self.is_zh();
+        self.data_feedback_seq = self.data_feedback_seq.wrapping_add(1);
+        let seq = self.data_feedback_seq;
+        let mins = match clean_append_copy_timeout_minutes(mins) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.data_feedback = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        let text = mins.to_string();
+        self.timeout_input
+            .update(cx, |input, cx| input.set_text(&text, cx));
+        let ok_msg = if zh {
+            format!("已保存：追加复制 {mins} 分钟无操作自动关闭")
+        } else {
+            format!("Saved: append copy timeout {mins} min")
+        };
+
+        self.persist_patch(
+            SettingsPatch {
+                append_copy_timeout_minutes: Some(mins),
+                ..Default::default()
+            },
+            PatchFeedback::Data(seq, ok_msg),
+            cx,
+        );
+    }
+
+    pub fn handle_permissions_action(
+        &mut self,
+        action: PermissionsAction,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zh = self.is_zh();
+        let Some(cmds) = self.commands.clone() else {
+            match action {
+                PermissionsAction::Refresh => {
+                    self.permissions_feedback = Some((
+                        true,
+                        if zh {
+                            "已刷新权限状态"
+                        } else {
+                            "Permissions refreshed"
+                        }
+                        .to_string(),
+                    ));
+                }
+                PermissionsAction::Request(PermissionKind::Accessibility) => {
+                    self.accessibility_granted = true;
+                    self.permissions_feedback = Some((
+                        true,
+                        if zh {
+                            "辅助功能权限已授权"
+                        } else {
+                            "Accessibility granted"
+                        }
+                        .to_string(),
+                    ));
+                }
+                PermissionsAction::Request(PermissionKind::ScreenRecording) => {
+                    self.screen_recording_granted = true;
+                    self.permissions_feedback = Some((
+                        true,
+                        if zh {
+                            "屏幕录制权限已授权"
+                        } else {
+                            "Screen Recording granted"
+                        }
+                        .to_string(),
+                    ));
+                }
+                PermissionsAction::OpenSettings(_) => {
+                    self.permissions_feedback = Some((
+                        true,
+                        if zh {
+                            "已请求打开系统隐私设置"
+                        } else {
+                            "Opened system privacy settings"
+                        }
+                        .to_string(),
+                    ));
+                }
+            }
+            cx.notify();
+            return;
+        };
+
+        match action {
+            PermissionsAction::Refresh => {
+                let task = cmds.permission_snapshot();
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| match outcome {
+                        Ok(snap) => {
+                            view.accessibility_granted = snap.accessibility.is_granted();
+                            view.screen_recording_granted = snap.screen_recording.is_granted();
+                            view.permissions_feedback = Some((
+                                true,
+                                if zh {
+                                    "已刷新系统权限状态"
+                                } else {
+                                    "System permission status refreshed"
+                                }
+                                .to_string(),
+                            ));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.permissions_feedback = Some((false, err.to_string()));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            PermissionsAction::Request(kind) => {
+                let task = cmds.request_permission(kind);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| match outcome {
+                        Ok(snap) => {
+                            view.accessibility_granted = snap.accessibility.is_granted();
+                            view.screen_recording_granted = snap.screen_recording.is_granted();
+                            let granted = match kind {
+                                PermissionKind::Accessibility => snap.accessibility.is_granted(),
+                                PermissionKind::ScreenRecording => {
+                                    snap.screen_recording.is_granted()
+                                }
+                            };
+                            let msg = if granted {
+                                if zh {
+                                    "权限已授予并生效"
+                                } else {
+                                    "Permission granted"
+                                }
+                            } else if zh {
+                                "已触发系统授权提示，请在系统设置中勾选 PasterToolsForDesktop 后等待自动刷新"
+                            } else {
+                                "System prompt triggered; enable PasterToolsForDesktop in System Settings"
+                            };
+                            view.permissions_feedback = Some((granted, msg.to_string()));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.permissions_feedback = Some((false, err.to_string()));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            PermissionsAction::OpenSettings(kind) => {
+                let task = cmds.open_permission_settings(kind);
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |view, cx| match outcome {
+                        Ok(()) => {
+                            view.permissions_feedback = Some((
+                                true,
+                                if zh {
+                                    "已打开系统设置页面，授权后将自动更新状态"
+                                } else {
+                                    "Opened system settings; status refreshes automatically"
+                                }
+                                .to_string(),
+                            ));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            view.permissions_feedback = Some((false, err.to_string()));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn handle_ocr_action(
+        &mut self,
+        action: OcrAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let zh = self.is_zh();
+        match action {
+            OcrAction::SetEngine(engine) => {
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                let msg = if zh {
+                    "已切换默认 OCR 引擎"
+                } else {
+                    "Default OCR engine updated"
+                };
+                self.persist_patch(
+                    SettingsPatch {
+                        ocr_engine: Some(engine),
+                        ..Default::default()
+                    },
+                    PatchFeedback::Ocr(self.ocr_feedback_seq, msg.into()),
+                    cx,
+                );
+            }
+            OcrAction::SetMode(mode) => {
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                let msg = if zh {
+                    "已更新本地识别精度"
+                } else {
+                    "Local OCR precision updated"
+                };
+                self.persist_patch(
+                    SettingsPatch {
+                        ocr_mode: Some(mode),
+                        ..Default::default()
+                    },
+                    PatchFeedback::Ocr(self.ocr_feedback_seq, msg.into()),
+                    cx,
+                );
+            }
+            OcrAction::SetLanguage(lang) => {
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                let seq = self.ocr_feedback_seq;
+                let cleaned = match clean_ocr_language_preference(&lang) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.ocr_feedback = Some((false, msg));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let id = self.language_writes.start(cleaned.clone());
+                self.ocr_language = self.language_writes.current();
+                cx.notify();
+                let ok_msg = if zh {
+                    "已保存 OCR 识别语言偏好"
+                } else {
+                    "OCR recognition language saved"
+                }
+                .to_string();
+                if let Some(cmds) = self.commands.clone() {
+                    let task = cmds.update_ocr_language_preference(cleaned);
+                    cx.spawn(async move |this, cx| {
+                        let outcome = task.await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.language_writes.settle(id, outcome.as_ref().ok());
+                            view.ocr_language = view.language_writes.current();
+                            if view.ocr_feedback_seq == seq {
+                                view.ocr_feedback = Some(match outcome {
+                                    Ok(_) => (true, ok_msg),
+                                    Err(err) => (false, err.to_string()),
+                                });
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.language_writes.settle(id, Some(&cleaned));
+                    self.ocr_feedback = Some((true, ok_msg));
+                }
+            }
+            OcrAction::StartNewProfile => {
+                self.profile_editor = self.profile_editor.wrapping_add(1);
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                self.selected_ocr_profile_id = None;
+                self.ocr_name_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.ocr_base_url_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.ocr_model_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.ocr_api_key_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.ocr_feedback = None;
+                let fh = self.ocr_base_url_input.read(cx).focus_handle(cx);
+                window.focus(&fh);
+                cx.notify();
+            }
+            OcrAction::SelectProfile(profile_id) => {
+                self.profile_editor = self.profile_editor.wrapping_add(1);
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                self.load_profile_into_inputs(&profile_id, cx);
+                self.ocr_feedback = None;
+                cx.notify();
+            }
+            OcrAction::SetActiveProfile(profile_id) => {
+                if let Some(cmds) = &self.commands {
+                    let task = cmds.set_openai_ocr_active_profile(profile_id);
+                    let message = if zh {
+                        "已切换 OpenAI OCR 主接口"
+                    } else {
+                        "Primary OpenAI OCR endpoint updated"
+                    };
+                    // 切换主接口与编辑某个接口是两个独立操作。
+                    self.submit_ocr_write(task, message, cx, |_, _, _| {});
+                } else {
+                    self.settings.cloud_ocr.active_openai_profile_id = profile_id;
+                    cx.notify();
+                }
+            }
+            OcrAction::DeleteProfile(profile_id) => {
+                if let Some(cmds) = &self.commands {
+                    let task = cmds.delete_openai_ocr_profile(profile_id.clone());
+                    let message = if zh {
+                        "已删除接口配置"
+                    } else {
+                        "Endpoint profile deleted"
+                    };
+                    let revisions = self.profile_revisions(cx);
+                    self.submit_ocr_write(task, message, cx, move |view, _, cx| {
+                        if view.selected_ocr_profile_id.as_deref() == Some(&profile_id) {
+                            view.discard_removed_profile(revisions, cx);
+                        }
+                    });
+                } else {
+                    self.settings
+                        .cloud_ocr
+                        .openai_profiles
+                        .retain(|p| p.id != profile_id);
+                    if self.selected_ocr_profile_id.as_deref() == Some(&profile_id) {
+                        self.sync_profile_from_settings(cx);
+                    }
+                    cx.notify();
+                }
+            }
+            OcrAction::SetPromptRole { index, role } => {
+                if let Some(entry) = self.ocr_prompt_rows.get_mut(index) {
+                    let normalized = normalize_prompt_role(&role);
+                    entry.role = normalized.to_string();
+                    entry.input.update(cx, |inp, cx| {
+                        inp.set_min_lines(min_lines_for_role(normalized));
+                        inp.set_placeholder(placeholder_for_role(normalized));
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+            }
+            OcrAction::AddPrompt => {
+                let role = "user".to_string();
+                let input = cx.new(|cx| {
+                    let mut inp = TextInputWindow::new_embedded_detached(cx);
+                    inp.set_multiline(true);
+                    inp.set_min_lines(min_lines_for_role(&role));
+                    inp.set_placeholder(placeholder_for_role(&role));
+                    inp
+                });
+                let fh = input.read(cx).focus_handle(cx);
+                self.ocr_prompt_rows.push(OcrPromptEntry { role, input });
+                window.focus(&fh);
+                cx.notify();
+            }
+            OcrAction::RemovePrompt(index) => {
+                if self.ocr_prompt_rows.len() > 1 && index < self.ocr_prompt_rows.len() {
+                    self.ocr_prompt_rows.remove(index);
+                    cx.notify();
+                }
+            }
+            OcrAction::ResetPrompts => {
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                self.ocr_prompt_rows = build_prompt_entries(&default_openai_ocr_prompts(), cx);
+                self.ocr_feedback = Some((
+                    true,
+                    if zh {
+                        "已恢复默认提示词，点击「保存提示词」生效"
+                    } else {
+                        "Default prompts restored; click Save Prompts to persist"
+                    }
+                    .to_string(),
+                ));
+                cx.notify();
+            }
+            OcrAction::SavePrompts => {
+                let prompts = self.collect_prompt_messages(cx);
+                let message = if zh {
+                    "已保存识别提示词"
+                } else {
+                    "Recognition prompts saved"
+                };
+                if let Some(cmds) = &self.commands {
+                    let task = cmds.save_openai_ocr_prompts(prompts);
+                    // 提示词输入实体保留光标、选区和后续输入，保存结果只更新已提交设置。
+                    self.submit_ocr_write(task, message, cx, |_, _, _| {});
+                } else {
+                    self.settings.cloud_ocr.custom_prompts = prompts;
+                    self.ocr_feedback = Some((true, message.into()));
+                    cx.notify();
+                }
+            }
+            OcrAction::ClearAllProfiles => {
+                if let Some(cmds) = &self.commands {
+                    let task = cmds.clear_openai_ocr_config();
+                    let message = if zh {
+                        "已清空全部 OpenAI OCR 端点配置"
+                    } else {
+                        "All OpenAI OCR profiles cleared"
+                    };
+                    let editor = self.profile_editor;
+                    let revisions = self.profile_revisions(cx);
+                    let prompts = prompt_stamp(&self.ocr_prompt_rows, cx);
+                    self.submit_ocr_write(task, message, cx, move |view, _, cx| {
+                        if editor == view.profile_editor
+                            || view.selected_ocr_profile_id.as_ref().is_some_and(|id| {
+                                !view
+                                    .settings
+                                    .cloud_ocr
+                                    .openai_profiles
+                                    .iter()
+                                    .any(|profile| &profile.id == id)
+                            })
+                        {
+                            view.discard_removed_profile(revisions, cx);
+                        }
+                        if prompt_stamp(&view.ocr_prompt_rows, cx) == prompts {
+                            view.ocr_prompt_rows =
+                                build_prompt_entries(&view.settings.cloud_ocr.custom_prompts, cx);
+                        }
+                    });
+                } else {
+                    self.settings.cloud_ocr.openai_profiles.clear();
+                    self.settings.cloud_ocr.active_openai_profile_id.clear();
+                    self.settings.cloud_ocr.configured = false;
+                    self.selected_ocr_profile_id = None;
+                    self.sync_profile_from_settings(cx);
+                    cx.notify();
+                }
+            }
+            OcrAction::SaveProfile => {
+                let editor = self.profile_editor;
+                // 新接口的 ID 由后台生成。在返回前重复点击不能创建第二条记录。
+                if self.saving_profile == Some(editor) {
+                    return;
+                }
+                let Some(cmds) = &self.commands else {
+                    let message = if zh {
+                        "离线预览模式未连接存储后端"
+                    } else {
+                        "Offline preview without store backend"
+                    };
+                    self.ocr_feedback = Some((false, message.into()));
+                    cx.notify();
+                    return;
+                };
+                let revisions = self.profile_revisions(cx);
+                // 加载时凭据库不可用也可能显示空值。只有主动编辑过的空值才表示清除。
+                let keep_key = self.selected_ocr_profile_id.is_some()
+                    && self.loaded_key_revision == Some(revisions[3]);
+                let profile = OpenaiOcrProfile {
+                    id: self.selected_ocr_profile_id.clone().unwrap_or_default(),
+                    name: self.ocr_name_input.read(cx).text().trim().to_string(),
+                    base_url: self.ocr_base_url_input.read(cx).text().trim().to_string(),
+                    model: self.ocr_model_input.read(cx).text().trim().to_string(),
+                    api_key: if keep_key {
+                        MASKED_SECRET_SENTINEL.into()
+                    } else {
+                        self.ocr_api_key_input.read(cx).text().trim().to_string()
+                    },
+                    has_api_key: false,
+                };
+                let stamp = prompt_stamp(&self.ocr_prompt_rows, cx);
+                // 初始快照尚未返回时，不能拿占位提示词覆盖已保存的内容。
+                let prompts = (self.bootstrap_loaded || stamp != self.initial_prompt_stamp)
+                    .then(|| self.collect_prompt_messages(cx));
+                let task = cmds.save_openai_ocr_profile(profile, prompts);
+                self.saving_profile = Some(editor);
+                self.ocr_feedback_seq = self.ocr_feedback_seq.wrapping_add(1);
+                self.ocr_feedback = None;
+                let seq = self.ocr_feedback_seq;
+                self.submit_settings(
+                    task,
+                    SettingsPatch::default(),
+                    cx,
+                    move |view, outcome, cx| {
+                        if view.saving_profile == Some(editor) {
+                            view.saving_profile = None;
+                        }
+                        let feedback = match outcome {
+                            Ok(saved) => {
+                                let edited = revisions != view.profile_revisions(cx)
+                                    || stamp != prompt_stamp(&view.ocr_prompt_rows, cx);
+                                if editor == view.profile_editor {
+                                    view.apply_saved_profile(&saved, revisions, cx);
+                                }
+                                let message = match (zh, edited) {
+                                    (true, true) => "已保存上次提交的内容，后续编辑仍待保存",
+                                    (false, true) => {
+                                        "Profile saved. Newer edits are still unsaved."
+                                    }
+                                    (true, false) => "已保存 OpenAI OCR 配置",
+                                    (false, false) => "OpenAI OCR profile saved",
+                                };
+                                (true, message.to_string())
+                            }
+                            Err(err) => (false, err.to_string()),
+                        };
+                        if seq == view.ocr_feedback_seq {
+                            view.ocr_feedback = Some(feedback);
+                        }
+                    },
+                );
+            }
+            OcrAction::InstallModels => {
+                self.on_model_event(ModelInstallEvent::InstallRequested, cx);
+            }
+            OcrAction::ReinstallModels => {
+                self.on_model_event(ModelInstallEvent::ReinstallRequested, cx);
+            }
+            OcrAction::CancelModelInstall => {
+                self.on_model_event(ModelInstallEvent::CancelRequested, cx);
+            }
+            OcrAction::RetryModelStatus => {
+                self.on_model_event(ModelInstallEvent::SectionEntered, cx);
+            }
+            OcrAction::RemoveModels => {
+                self.on_model_event(ModelInstallEvent::RemoveRequested, cx);
+            }
+        }
+    }
+
+    pub fn handle_shortcuts_action(
+        &mut self,
+        action: ShortcutsAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutsAction::StartRecording(target) => {
+                let was_recording = self.recording_target.is_some();
+                self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+                self.recording_target = Some(target);
+                self.shortcuts_feedback = None;
+                window.focus(&self.focus_handle);
+                if !was_recording {
+                    if let Some(ref cmds) = self.commands {
+                        std::mem::drop(cmds.set_hotkeys_enabled(false));
+                    }
+                }
+                cx.notify();
+            }
+            ShortcutsAction::CancelRecording => {
+                if self.recording_target.take().is_some() {
+                    self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+                    if let Some(ref cmds) = self.commands {
+                        std::mem::drop(cmds.set_hotkeys_enabled(true));
+                    }
+                    cx.notify();
+                }
+            }
+            ShortcutsAction::RestoreDefault(target) => {
+                if self.recording_target.take().is_some() {
+                    if let Some(ref cmds) = self.commands {
+                        std::mem::drop(cmds.set_hotkeys_enabled(true));
+                    }
+                }
+                match target {
+                    ShortcutTarget::Panel => {
+                        self.panel_shortcut_draft = DEFAULT_SHORTCUT.to_string();
+                    }
+                    ShortcutTarget::Ocr => {
+                        self.ocr_shortcut_draft = DEFAULT_OCR_SHORTCUT.to_string();
+                    }
+                }
+                self.persist_shortcut(target, cx);
+            }
+            ShortcutsAction::Save(target) => {
+                if self.recording_target.take().is_some() {
+                    if let Some(ref cmds) = self.commands {
+                        std::mem::drop(cmds.set_hotkeys_enabled(true));
+                    }
+                }
+                self.persist_shortcut(target, cx);
+            }
+        }
+    }
+
+    fn persist_shortcut(&mut self, target: ShortcutTarget, cx: &mut Context<Self>) {
+        let zh = self.is_zh();
+        self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+        let seq = self.shortcuts_feedback_seq;
+        let (draft, other_saved) = match target {
+            ShortcutTarget::Panel => (
+                self.panel_shortcut_draft.clone(),
+                self.settings.ocr_shortcut.as_str(),
+            ),
+            ShortcutTarget::Ocr => (
+                self.ocr_shortcut_draft.clone(),
+                self.settings.shortcut.as_str(),
+            ),
+        };
+        let cleaned = match clean_shortcut_portable(draft) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.shortcuts_feedback = Some((false, msg));
+                cx.notify();
+                return;
+            }
+        };
+        if shortcuts_conflict(&cleaned, other_saved) {
+            self.shortcuts_feedback = Some((
+                false,
+                if zh {
+                    "主面板快捷键与截图 OCR 快捷键不能相同"
+                } else {
+                    "Panel shortcut and OCR shortcut cannot be identical"
+                }
+                .to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+
+        let ok_msg = if zh {
+            format!("快捷键已保存并注册：{cleaned}")
+        } else {
+            format!("Shortcut saved: {cleaned}")
+        };
+
+        if let Some(cmds) = self.commands.clone() {
+            let submitted = match target {
+                ShortcutTarget::Panel => self.panel_shortcut_draft.clone(),
+                ShortcutTarget::Ocr => self.ocr_shortcut_draft.clone(),
+            };
+            let task = match target {
+                ShortcutTarget::Panel => cmds.update_main_shortcut(cleaned),
+                ShortcutTarget::Ocr => cmds.update_ocr_shortcut(cleaned),
+            };
+            self.submit_settings(
+                task,
+                SettingsPatch::default(),
+                cx,
+                move |view, outcome, _| {
+                    if view.shortcuts_feedback_seq != seq {
+                        return;
+                    }
+                    let (draft, saved) = match target {
+                        ShortcutTarget::Panel => {
+                            (&mut view.panel_shortcut_draft, &view.settings.shortcut)
+                        }
+                        ShortcutTarget::Ocr => {
+                            (&mut view.ocr_shortcut_draft, &view.settings.ocr_shortcut)
+                        }
+                    };
+                    if *draft == submitted {
+                        draft.clone_from(saved);
+                    }
+                    view.shortcuts_feedback = Some(match outcome {
+                        Ok(_) => (true, ok_msg),
+                        Err(err) => (false, err.to_string()),
+                    });
+                },
+            );
+        } else {
+            match target {
+                ShortcutTarget::Panel => {
+                    self.settings.shortcut = cleaned.clone();
+                    self.panel_shortcut_draft = cleaned;
+                }
+                ShortcutTarget::Ocr => {
+                    self.settings.ocr_shortcut = cleaned.clone();
+                    self.ocr_shortcut_draft = cleaned;
+                }
+            }
+            self.shortcuts_feedback = Some((true, ok_msg));
+            cx.notify();
+        }
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_lower = ev.keystroke.key.to_ascii_lowercase();
+        if key_lower == "tab"
+            && self.active_section == SettingsSection::General
+            && self.recording_target.is_none()
+        {
+            if ev.keystroke.modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if (key_lower == "escape" || key_lower == "esc")
+            && self.active_section == SettingsSection::Ocr
+            && matches!(self.model_install_state, ModelInstallState::ConfirmRemove)
+        {
+            self.cancel_model_confirm(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let Some(target) = self.recording_target else {
+            return;
+        };
+        if ev.is_held {
+            cx.stop_propagation();
+            return;
+        }
+        if key_lower == "escape" || key_lower == "esc" {
+            self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+            self.recording_target = None;
+            if let Some(ref cmds) = self.commands {
+                std::mem::drop(cmds.set_hotkeys_enabled(true));
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if let Some(recorded) = format_recorded_keystroke(ev) {
+            self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+            match target {
+                ShortcutTarget::Panel => self.panel_shortcut_draft = recorded.clone(),
+                ShortcutTarget::Ocr => self.ocr_shortcut_draft = recorded.clone(),
+            }
+            self.recording_target = None;
+            if let Some(ref cmds) = self.commands {
+                std::mem::drop(cmds.set_hotkeys_enabled(true));
+            }
+            let zh = self.is_zh();
+            self.shortcuts_feedback = Some((
+                true,
+                if zh {
+                    format!("已录制 {recorded}，点击「保存」使其生效")
+                } else {
+                    format!("Recorded {recorded}; click Save to apply")
+                },
+            ));
+            cx.stop_propagation();
+            cx.notify();
+        } else {
+            let is_modifier_only = matches!(
+                key_lower.as_str(),
+                "control"
+                    | "ctrl"
+                    | "shift"
+                    | "alt"
+                    | "option"
+                    | "meta"
+                    | "super"
+                    | "platform"
+                    | "command"
+                    | "cmd"
+                    | "win"
+                    | "windows"
+                    | "function"
+                    | "fn"
+            );
+            if !is_modifier_only {
+                self.shortcuts_feedback_seq = self.shortcuts_feedback_seq.wrapping_add(1);
+                let zh = self.is_zh();
+                self.shortcuts_feedback = Some((
+                    false,
+                    if zh {
+                        "请同时按下修饰键（Ctrl / Cmd / Alt / Shift）与主键"
+                    } else {
+                        "Press a modifier (Ctrl / Cmd / Alt / Shift) together with a key"
+                    }
+                    .to_string(),
+                ));
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+}
+
+fn normalize_prompt_role(role: &str) -> &'static str {
+    if role.trim().eq_ignore_ascii_case("system") {
+        "system"
+    } else {
+        "user"
+    }
+}
+
+fn min_lines_for_role(role: &str) -> usize {
+    if role.eq_ignore_ascii_case("system") {
+        3
+    } else {
+        2
+    }
+}
+
+fn placeholder_for_role(role: &str) -> &'static str {
+    if role.eq_ignore_ascii_case("system") {
+        "输入系统提示词（例如输出要求、排版约束）..."
+    } else {
+        "输入用户提示词（支持 {recognition_language} 占位符）..."
+    }
+}
+
+fn prompt_stamp(entries: &[OcrPromptEntry], cx: &App) -> Vec<(gpui::EntityId, u64, String)> {
+    entries
+        .iter()
+        .map(|row| {
+            (
+                row.input.entity_id(),
+                row.input.read(cx).text_revision(),
+                row.role.clone(),
+            )
+        })
+        .collect()
+}
+
+fn build_prompt_entries(
+    messages: &[CloudOcrPromptMessage],
+    cx: &mut Context<SettingsWindow>,
+) -> Vec<OcrPromptEntry> {
+    let source = if messages.is_empty() {
+        default_openai_ocr_prompts()
+    } else {
+        messages.to_vec()
+    };
+    source
+        .into_iter()
+        .map(|msg| {
+            let role = normalize_prompt_role(&msg.role).to_string();
+            let input = cx.new(|cx| {
+                let mut inp = TextInputWindow::new_embedded_detached(cx);
+                inp.set_multiline(true);
+                inp.set_min_lines(min_lines_for_role(&role));
+                inp.set_placeholder(placeholder_for_role(&role));
+                inp.set_text(&msg.content, cx);
+                inp
+            });
+            OcrPromptEntry { role, input }
+        })
+        .collect()
+}
+
+impl SettingsWindow {
+    fn collect_prompt_messages(&self, cx: &App) -> Vec<CloudOcrPromptMessage> {
+        let collected: Vec<CloudOcrPromptMessage> = self
+            .ocr_prompt_rows
+            .iter()
+            .filter_map(|entry| {
+                let content = entry.input.read(cx).text().trim().to_string();
+                if content.is_empty() {
+                    return None;
+                }
+                Some(CloudOcrPromptMessage {
+                    role: normalize_prompt_role(&entry.role).to_string(),
+                    content,
+                })
+            })
+            .collect();
+        if collected.is_empty() {
+            default_openai_ocr_prompts()
+        } else {
+            collected
+        }
+    }
+}
+
+pub fn default_masked_settings() -> AppSettings {
+    AppSettings {
+        shortcut: DEFAULT_SHORTCUT.to_string(),
+        ocr_shortcut: DEFAULT_OCR_SHORTCUT.to_string(),
+        retention_days: DEFAULT_RETENTION_DAYS,
+        append_copy_timeout_minutes: DEFAULT_APPEND_COPY_TIMEOUT_MINUTES,
+        panel_open_behavior: PanelOpenBehavior::History,
+        panel_layout: PanelLayout::Top,
+        ocr_mode: OcrMode::Fast,
+        ocr_engine: OcrEngine::Local,
+        language: Language::System,
+        cloud: CloudSettings {
+            api_address: String::new(),
+            api_key: String::new(),
+            enabled: false,
+            last_connected_at: None,
+        },
+        cloud_ocr: CloudOcrSettings {
+            openai_base_url: String::new(),
+            openai_model: String::new(),
+            openai_api_key: String::new(),
+            openai_profiles: Vec::new(),
+            active_openai_profile_id: String::new(),
+            custom_prompts: default_openai_ocr_prompts(),
+            configured: false,
+        },
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let theme = ThemeMode::current(cx).resolve(system_dark);
+        let strings = strings_for(self.settings.language);
+
+        // 同步所有嵌入式表单输入框的明暗主题令牌
+        for input in [
+            &self.retention_input,
+            &self.timeout_input,
+            &self.ocr_name_input,
+            &self.ocr_base_url_input,
+            &self.ocr_model_input,
+            &self.ocr_api_key_input,
+        ] {
+            input.update(cx, |inp, _cx| inp.sync_theme(theme));
+        }
+        for row in &self.ocr_prompt_rows {
+            row.input.update(cx, |inp, _cx| inp.sync_theme(theme));
+        }
+
+        let compact = f32::from(window.viewport_size().width) < 600.;
+        let nav_items = [
+            (
+                SettingsSection::General,
+                "sliders",
+                strings.settings_general,
+            ),
+            (
+                SettingsSection::Shortcuts,
+                "keyboard",
+                strings.settings_shortcuts,
+            ),
+            (SettingsSection::Data, "database", strings.settings_data),
+            (
+                SettingsSection::Permissions,
+                "shield",
+                strings.settings_permissions,
+            ),
+            (SettingsSection::Ocr, "scan-text", strings.settings_ocr),
+            (
+                SettingsSection::CloudSync,
+                "cloud",
+                strings.settings_cloud_sync,
+            ),
+            (SettingsSection::About, "info", strings.settings_about),
+        ];
+
+        let settings_entity = cx.entity().downgrade();
+        let update_hook = self.before_install_hook.clone();
+        let content = match self.active_section {
+            SettingsSection::General => render_general_section(
+                &self.settings,
+                ThemeMode::current(cx),
+                self.login_item,
+                self.general_feedback.as_ref(),
+                strings,
+                system_dark,
+                move |action, _window, cx| {
+                    let _ = settings_entity.update(cx, |win, cx| {
+                        win.handle_general_action(action, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            SettingsSection::Shortcuts => render_shortcuts_section(
+                &self.settings,
+                ShortcutsView {
+                    panel_draft: &self.panel_shortcut_draft,
+                    ocr_draft: &self.ocr_shortcut_draft,
+                    recording: self.recording_target,
+                    feedback: self.shortcuts_feedback.as_ref(),
+                },
+                strings,
+                theme,
+                move |action, window, cx| {
+                    let _ = settings_entity.update(cx, |win, cx| {
+                        win.handle_shortcuts_action(action, window, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            SettingsSection::Data => {
+                let retention_focused = self
+                    .retention_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let timeout_focused = self
+                    .timeout_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                render_data_section(
+                    &self.settings,
+                    DataFormView {
+                        retention_input: self.retention_input.clone(),
+                        retention_focused,
+                        timeout_input: self.timeout_input.clone(),
+                        timeout_focused,
+                        stats: self.storage_stats,
+                        feedback: self.data_feedback.as_ref(),
+                    },
+                    strings,
+                    theme,
+                    move |action, window, cx| {
+                        let _ = settings_entity.update(cx, |win, cx| {
+                            win.handle_data_action(action, window, cx);
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            SettingsSection::Permissions => render_permissions_section(
+                self.accessibility_granted,
+                self.screen_recording_granted,
+                self.settings.language,
+                self.permissions_feedback.as_ref(),
+                strings,
+                theme,
+                move |action, window, cx| {
+                    let _ = settings_entity.update(cx, |win, cx| {
+                        win.handle_permissions_action(action, window, cx);
+                    });
+                },
+            )
+            .into_any_element(),
+            SettingsSection::Ocr => {
+                let focused_field = if self
+                    .ocr_name_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    Some(OcrField::Name)
+                } else if self
+                    .ocr_base_url_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    Some(OcrField::BaseUrl)
+                } else if self
+                    .ocr_model_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    Some(OcrField::Model)
+                } else if self
+                    .ocr_api_key_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    Some(OcrField::ApiKey)
+                } else {
+                    self.ocr_prompt_rows
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, row)| {
+                            row.input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
+                                .then_some(OcrField::Prompt(idx))
+                        })
+                };
+
+                let prompt_rows: Vec<OcrPromptRowView> = self
+                    .ocr_prompt_rows
+                    .iter()
+                    .map(|row| OcrPromptRowView {
+                        role: row.role.clone(),
+                        input: row.input.clone(),
+                    })
+                    .collect();
+
+                let model_generation = self.model_generation;
+                let model_focused_handle = window.focused(cx);
+                render_ocr_section(
+                    &self.settings,
+                    OcrFormView {
+                        ocr_language: &self.ocr_language,
+                        selected_profile_id: self.selected_ocr_profile_id.as_deref(),
+                        saving_profile: self.saving_profile == Some(self.profile_editor),
+                        name_input: self.ocr_name_input.clone(),
+                        base_url_input: self.ocr_base_url_input.clone(),
+                        model_input: self.ocr_model_input.clone(),
+                        api_key_input: self.ocr_api_key_input.clone(),
+                        prompt_rows: &prompt_rows,
+                        focused_field,
+                        feedback: self.ocr_feedback.as_ref(),
+                        model_install: &self.model_install_state,
+                        model_focus: &self.model_focus,
+                        focused_handle: model_focused_handle,
+                    },
+                    strings,
+                    theme,
+                    move |action, window, cx| {
+                        let _ = settings_entity.update(cx, |win, cx| {
+                            if matches!(
+                                action,
+                                OcrAction::InstallModels
+                                    | OcrAction::ReinstallModels
+                                    | OcrAction::CancelModelInstall
+                                    | OcrAction::RemoveModels
+                                    | OcrAction::RetryModelStatus
+                            ) && (model_generation != win.model_generation
+                                || win.active_section != SettingsSection::Ocr)
+                            {
+                                return;
+                            }
+                            win.handle_ocr_action(action, window, cx);
+                        });
+                    },
+                )
+                .into_any_element()
+            }
+            SettingsSection::CloudSync => {
+                render_cloud_sync_section(&self.settings, strings, theme).into_any_element()
+            }
+            SettingsSection::About => render_about_section(
+                env!("CARGO_PKG_VERSION"),
+                &self.release_channel,
+                &self.updater_state,
+                self.settings.language,
+                strings,
+                theme,
+                move |_window, cx| {
+                    open_update_dialog_window_with_hook(cx, update_hook.clone());
+                },
+            )
+            .into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .font_family(ui_font_family())
+            .bg(theme.bg_app)
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            // Narrow windows retain the same navigation order with tooltips.
+            .child(
+                div()
+                    .debug_selector(|| "settings-nav".into())
+                    .w(px(if compact {
+                        crate::theme::TOOL_RAIL_WIDTH
+                    } else {
+                        168.
+                    }))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.border_hairline)
+                    .bg(theme.bg_app)
+                    .px(px(if compact { 8. } else { 10. }))
+                    .py(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .when(compact, |el| el.justify_center())
+                            .when(!compact, |el| el.pl(px(6.)))
+                            .child(crate::views::brand_mark(32.))
+                            .when(!compact, |el| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(crate::views::brand_wordmark(theme))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(theme.text_3)
+                                                .truncate()
+                                                .child(strings.settings_title),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("settings-sections")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(nav_items.into_iter().map(|(sec, icon_name, label)| {
+                                let active = self.active_section == sec;
+                                let fg = if active {
+                                    theme.accent_strong
+                                } else {
+                                    theme.text_2
+                                };
+                                let hover_bg = if active {
+                                    theme.row_selected
+                                } else {
+                                    theme.surface_hover
+                                };
+                                div()
+                                    .id(icon_name)
+                                    .relative()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h(px(36.))
+                                    .when(compact, |el| {
+                                        el.justify_center().tooltip(move |_, cx| {
+                                            cx.new(|_| crate::views::ToolTip(label, theme)).into()
+                                        })
+                                    })
+                                    .when(!compact, |el| el.px(px(12.)))
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        theme.row_selected
+                                    } else {
+                                        gpui::rgba(0x00000000)
+                                    })
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .text_size(px(13.))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(fg)
+                                    .when(active, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(7.))
+                                                .bottom(px(7.))
+                                                .w(px(SPINE_WIDTH))
+                                                .rounded_full()
+                                                .bg(theme.accent),
+                                        )
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            this.select_section(sec, cx);
+                                        }),
+                                    )
+                                    .child(icon(icon_name, 16.0, fg))
+                                    .when(!compact, |el| {
+                                        el.child(div().min_w_0().truncate().child(label))
+                                    })
+                            })),
+                    )
+                    .when(!compact, |el| {
+                        el.child(
+                            div()
+                                .pl(px(12.))
+                                .font_family(mono_font_family())
+                                .text_size(px(11.))
+                                .text_color(theme.text_3)
+                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                        )
+                    }),
+            )
+            // 右侧可滚动设置内容区
+            .child(
+                div()
+                    .id("settings-content-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.surface)
+                    .p(px(if compact { 12. } else { 22. }))
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+    }
+}

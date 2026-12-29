@@ -1,0 +1,10 @@
+iPaste
+Copyright 2026 iPaste Contributors
+
+This product includes software developed by the iPaste Contributors.
+
+PasterToolsForDesktop
+Modified by huangsheng6668 and contributors, 2026.
+Derived from https://github.com/iPaste-app/iPaste and https://github.com/huangsheng6668/iPaste.
+Changes include the native Rust/GPUI desktop, redesigned interface, application
+identity, storage isolation, packaging and independent update channel.

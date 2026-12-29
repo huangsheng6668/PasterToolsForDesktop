@@ -1,0 +1,27 @@
+{
+  "name": "paster-tools-for-desktop",
+  "private": true,
+  "version": "1.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "cargo run --locked -p ipaste-gpui --bin PasterToolsForDesktop -- --preview",
+    "build": "cargo build --locked --release -p ipaste-gpui --bin PasterToolsForDesktop",
+    "build:all": "npm run build && npm run build:mocr-engine",
+    "preview": "npm run dev -- --seed-demo",
+    "release": "node scripts/bump-version.mjs",
+    "test": "npm run test:scripts && cargo test --locked --workspace",
+    "test:scripts": "node --test scripts/release-channels.node-test.mjs scripts/release-runner-watchdog.node-test.mjs",
+    "lint": "eslint scripts --max-warnings 0",
+    "lint:fix": "eslint scripts --fix",
+    "lint:rust": "cargo clippy --locked --workspace --all-targets -- -D warnings",
+    "fmt:rust": "cargo fmt --all",
+    "fmt:rust:check": "cargo fmt --all -- --check",
+    "build:mocr-engine": "node scripts/build-mocr-engine.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@tauri-apps/cli": "^2.11.5",
+    "eslint": "^10.8.0"
+  }
+}

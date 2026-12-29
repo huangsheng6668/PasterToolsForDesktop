@@ -1,0 +1,53 @@
+name: Publish offline signatures
+
+on:
+  push:
+    branches: [main]
+    paths: ['docs/releases/v*/**.sig']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      startsWith(github.event.head_commit.message, 'release: sign v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - name: Check draft, source revision and signed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node --input-type=module -e "import { assertWorkspaceVersionsAligned } from './scripts/bump-version.mjs'; console.log(await assertWorkspaceVersionsAligned('.'));")"
+          tag="v$version"
+          [[ "$MESSAGE" == "release: sign $tag" ]]
+          [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
+          [[ "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" == "$(git rev-parse HEAD^)" ]]
+          git diff --exit-code HEAD^ HEAD -- . ":(exclude)docs/releases/$tag/*.sig"
+          dest="$RUNNER_TEMP/verified"
+          mkdir -p "$dest"
+          gh release download "$tag" --dir "$dest"
+          cp "docs/releases/$tag/"*.sig "$dest/"
+          for arch in x64 aarch64; do
+            test -s "$dest/PasterToolsForDesktop_${version}_${arch}.dmg"
+          done
+          cargo run --locked -p ipaste-updater --example verify_release -- "$dest"
+          (cd "$dest" && sha256sum *.exe *.app.tar.gz *.dmg > SHA256SUMS)
+          gh release upload "$tag" "$dest/"*.sig "$dest/SHA256SUMS" --clobber
+          RELEASE_ASSET_DIR="$dest" node scripts/finalize-release.mjs
+          gh release view "$tag" --json url,isDraft,tagName,assets --jq '{url,isDraft,tagName,assets:[.assets[].name]}'

@@ -1,0 +1,67 @@
+# Rust workspace build artifacts
+/target/
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+.wrangler/
+key/*.key
+!key/*.key.pub
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Superpowers working docs (specs/plans) - local only
+/docs/superpowers/
+# SDD working files
+.superpowers/
+# Local AI agent/tooling state (never commit)
+.reasonix/
+.zcode/
+.zcodeignore
+.codegraph/
+.mimosa/
+
+# Superdesign canvas workflow state
+.superdesign/
+
+# Isolated development worktrees
+/.worktrees/
+
+# Git worktrees
+.worktrees/
+
+# throwaway OCR feasibility spike sandbox (Task 0)
+ocr-spike/
+
+# WorkBuddy agent local workspace
+.workbuddy/
+
+# Local tools, credentials and signing material
+.agents/
+.codex/
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite3*
