@@ -1,0 +1,44 @@
+name: Finalize release
+
+# 修复已发布 release 的 latest.json（例如某平台 job 因网络失败、清单里缺平台，
+# 或旧版本清单被并发的矩阵 job 写残缺）。只重建清单并把 release 置为 latest，
+# 不重新构建任何产物。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag（例如 v1.0.0 或 PasterToolsForDesktop-gpui-v1.0.0）"
+        required: true
+        type: string
+      channel:
+        description: "发布通道（默认 stable，使用 latest.json）"
+        required: false
+        type: choice
+        default: stable
+        options:
+          - stable
+          - native-gpui-preview
+          - native-gpui
+
+jobs:
+  finalize:
+    name: Rebuild updater manifest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rebuild channel manifest and republish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
+        run: node scripts/finalize-release.mjs
