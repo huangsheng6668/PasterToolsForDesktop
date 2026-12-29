@@ -771,18 +771,29 @@ fn launch_options_parse_and_safe_data_dir_guard() {
 
     assert!(LaunchOptions::parse(["--unknown"]).is_err());
 
-    assert!(assert_safe_isolated_data_dir(Path::new(
-        r"C:\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
-    ))
-    .is_err());
-    assert!(assert_safe_isolated_data_dir(Path::new(
-        r"\\?\C:\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
-    ))
-    .is_err());
-    assert!(assert_safe_isolated_data_dir(Path::new(
-        r"C:\Temp\..\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
-    ))
-    .is_err());
+    // Windows drive and verbatim paths are single filename components on Unix.
+    #[cfg(windows)]
+    {
+        assert!(assert_safe_isolated_data_dir(Path::new(
+            r"C:\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
+        ))
+        .is_err());
+        assert!(assert_safe_isolated_data_dir(Path::new(
+            r"\\?\C:\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
+        ))
+        .is_err());
+        assert!(assert_safe_isolated_data_dir(Path::new(
+            r"C:\Temp\..\Users\alice\AppData\Roaming\com.huangsheng6668.pastertoolsfordesktop"
+        ))
+        .is_err());
+    }
+    #[cfg(unix)]
+    for path in [
+        "/home/alice/.local/share/com.huangsheng6668.pastertoolsfordesktop",
+        "/home/alice/.local/test/../share/com.huangsheng6668.pastertoolsfordesktop/clip-images",
+    ] {
+        assert!(assert_safe_isolated_data_dir(Path::new(path)).is_err());
+    }
     assert!(assert_safe_isolated_data_dir(Path::new(
         "/Users/alice/Library/Application Support/com.huangsheng6668.pastertoolsfordesktop"
     ))
@@ -2514,9 +2525,9 @@ fn redraw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
 }
 
-/// 真实命令层 + 未安装模型：结果窗收到 `ModelNotInstalled` 后显示错误并提供「打开设置」。
+/// Only Windows offers Paddle. Unsupported platforms must not offer to install missing models.
 #[gpui::test]
-fn missing_models_error_offers_settings(cx: &mut TestAppContext) {
+fn local_ocr_error_offers_settings_only_for_missing_models(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("tempdir");
     let app_ctx =
         ipaste_gpui::app::start_preview_context(dir.path().to_path_buf()).expect("preview ctx");
@@ -2552,18 +2563,20 @@ fn missing_models_error_offers_settings(cx: &mut TestAppContext) {
     let state = wcx.read(|app| w.read(app).state.clone());
     assert!(!state.recognizing, "识别应已结束");
     assert!(state.error.is_some(), "未安装模型应报错");
-    assert!(
+    assert_eq!(
         wcx.read(|app| w.read(app).missing_models),
-        "类型化错误应标记缺模型"
+        cfg!(windows),
+        "仅 Windows 未安装模型时应标记缺模型"
     );
     assert!(state.text.is_empty());
     assert_eq!(state.last_clipboard_write, None);
     wcx.run_until_parked();
     // 状态在上一帧之后才变化：重画一帧再查询布局
     wcx.simulate_resize(size(px(641.), px(520.)));
-    assert!(
+    assert_eq!(
         wcx.debug_bounds("ocr-result-open-settings").is_some(),
-        "未安装模型时应显示「打开设置」"
+        cfg!(windows),
+        "只有支持安装本地模型时才显示「打开设置」"
     );
     assert!(wcx.debug_bounds("ocr-result-copy").is_none());
     assert!(wcx.debug_bounds("ocr-result-retry").is_some());

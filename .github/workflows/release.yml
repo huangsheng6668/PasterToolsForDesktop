@@ -74,14 +74,13 @@ jobs:
               # A corrected build may supersede an unpublished draft from this branch only.
               [[ "${{ steps.meta.outputs.offline }}" == true && "$previous" =~ ^[0-9a-f]{40}$ ]]
               [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_SHA" --jq .status)" == ahead ]]
-              [[ -z "$(git ls-remote origin "refs/tags/$tag")" ]]
               # Previous jobs must finish uploading before the draft can be reused.
               while true; do
                 pending="$(gh run list --workflow release.yml --commit "$previous" --json status --jq '.[] | select(.status != "completed") | .status')"
                 [[ -n "$pending" ]] || break
                 sleep 30
               done
-              gh release edit "$tag" --target "$GITHUB_SHA" --notes-file "$notes_file"
+              # Keep the draft private. Publishing later resolves the existing version tag.
             fi
           else
             gh release create "$tag" \
@@ -89,6 +88,21 @@ jobs:
               --draft \
               --title "PasterToolsForDesktop v${version}" \
               "${notes_args[@]}"
+          fi
+
+      - name: Tag the exact source for offline signing
+        if: steps.meta.outputs.offline == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          existing="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)"
+          if [[ -z "$existing" ]]; then
+            git push origin "$GITHUB_SHA:refs/tags/$TAG"
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            echo "Refusing to move an existing release tag" >&2
+            exit 1
           fi
 
   release:

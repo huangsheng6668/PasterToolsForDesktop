@@ -37,7 +37,7 @@ jobs:
           tag="v$version"
           [[ "$MESSAGE" == "release: sign $tag" ]]
           [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]
-          source="$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)"
+          source="$(git rev-parse "refs/tags/$tag^{commit}")"
           [[ "$source" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$source" HEAD^
           # Only integration tests and CI workflows may change after building.
