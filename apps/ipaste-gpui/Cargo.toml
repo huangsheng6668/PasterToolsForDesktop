@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-gpui"
-version = "1.0.1"
+version = "1.0.2"
 description = "Native GPUI desktop entrypoint for PasterToolsForDesktop."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"
@@ -41,6 +41,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

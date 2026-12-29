@@ -527,9 +527,25 @@ fn confirmed_selection_crops_and_hands_off_to_result_window(cx: &mut TestAppCont
     cx.update(|app| ipaste_gpui::screenshot_ocr::start_screenshot_ocr(app, &flow));
     let _ = wait_for_selecting(cx, &flow);
 
-    let overlay: AnyWindowHandle = cx.update(|app| overlay_windows(app)[0].into());
-    let mut ocx = VisualTestContext::from_window(overlay, cx);
-    drag_select(&mut ocx);
+    let overlay = cx.update(|app| overlay_windows(app)[0]);
+    let mut ocx = VisualTestContext::from_window(overlay.into(), cx);
+    // 不预先点击或手动激活窗口，首次按下就必须建立选区起点。
+    ocx.simulate_mouse_down(
+        Point::new(px(10.), px(4.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    let anchor = overlay
+        .update(cx, |view, _, _| view.rect())
+        .unwrap()
+        .unwrap();
+    assert_eq!((anchor.left, anchor.top), (10., 4.));
+    ocx.simulate_mouse_up(
+        Point::new(px(50.), px(20.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    ocx.run_until_parked();
 
     // 确认后立刻关闭全部遮罩窗
     cx.update(|app| assert!(overlay_windows(app).is_empty(), "确认后遮罩窗应全部关闭"));

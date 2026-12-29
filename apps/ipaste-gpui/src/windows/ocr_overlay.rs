@@ -110,6 +110,16 @@ impl OcrOverlayWindow {
         self.selection.is_finished()
     }
 
+    fn accepts_input(&self, window: &Window) -> bool {
+        // GPUI queues WM_ACTIVATE but delivers button presses synchronously.
+        // The first press may itself be what activated this monitor.
+        #[cfg(windows)]
+        if self.native_placed {
+            return Self::has_input_focus(window);
+        }
+        !self.was_active || window.is_window_active()
+    }
+
     fn layout_matches(&self, window: &Window) -> bool {
         #[cfg(windows)]
         if !self.still_aligned(window) {
@@ -138,8 +148,7 @@ impl OcrOverlayWindow {
             return;
         }
         if event != OverlayEvent::Escape
-            && ((self.geometry.is_some() && self.frame.is_none())
-                || (self.was_active && !window.is_window_active()))
+            && ((self.geometry.is_some() && self.frame.is_none()) || !self.accepts_input(window))
         {
             return;
         }
@@ -206,9 +215,7 @@ impl Render for OcrOverlayWindow {
             .track_focus(&self.focus_handle)
             // Esc 取消（按键只送达已聚焦元素，冒泡阶段处理）。
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && (!view.was_active || window.is_window_active())
-                {
+                if event.keystroke.key == "escape" && view.accepts_input(window) {
                     cx.stop_propagation();
                     view.dispatch(OverlayEvent::Escape, window, cx);
                 }

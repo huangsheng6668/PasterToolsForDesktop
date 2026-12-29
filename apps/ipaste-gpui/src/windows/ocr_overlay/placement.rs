@@ -11,8 +11,10 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
     },
+    UI::Input::KeyboardAndMouse::{GetFocus, SetActiveWindow},
     UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNA,
     },
 };
 
@@ -42,6 +44,21 @@ fn matches(frame: OverlayGeometry, rect: RECT) -> bool {
     (rect.left, rect.top) == frame.origin
         && i64::from(rect.right) - i64::from(rect.left) == i64::from(frame.size.0)
         && i64::from(rect.bottom) - i64::from(rect.top) == i64::from(frame.size.1)
+}
+
+fn focus_index(mut frames: impl Iterator<Item = OverlayGeometry>, cursor: Option<POINT>) -> usize {
+    // Cursor and frozen bounds are both physical. Use half-open edges even
+    // where two displays with different scale factors meet at zero.
+    cursor
+        .and_then(|point| {
+            frames.position(|frame| {
+                let x = i64::from(point.x) - i64::from(frame.origin.0);
+                let y = i64::from(point.y) - i64::from(frame.origin.1);
+                (0..i64::from(frame.size.0)).contains(&x)
+                    && (0..i64::from(frame.size.1)).contains(&y)
+            })
+        })
+        .unwrap_or(0)
 }
 
 fn aligned(hwnd: HWND, frame: OverlayGeometry) -> bool {
@@ -81,7 +98,51 @@ fn placement(frame: OverlayGeometry, outer: RECT, client: RECT) -> Option<[i32; 
 }
 
 impl OcrOverlayWindow {
-    pub(crate) fn present(
+    pub(crate) fn present_all(
+        pending: Vec<(WindowHandle<Self>, OverlayGeometry, Arc<RenderImage>)>,
+        cx: &mut AsyncApp,
+    ) -> bool {
+        for (handle, geometry, image) in &pending {
+            if !Self::present(*handle, *geometry, image.clone(), cx) {
+                return false;
+            }
+        }
+        // ShowWindow dispatches WM_SHOWWINDOW synchronously. Release GPUI's
+        // borrow first and don't activate each monitor in enumeration order.
+        for (handle, _, _) in &pending {
+            let Ok(Some(hwnd)) = handle.update(cx, |_, window, _| window_handle(window)) else {
+                return false;
+            };
+            // SAFETY: Reacquired on the owning thread with no intervening yield.
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNA);
+                if IsWindowVisible(hwnd) == 0 {
+                    return false;
+                }
+            }
+        }
+        let mut point = POINT::default();
+        // SAFETY: GetCursorPos only writes to this stack value.
+        let cursor = (unsafe { GetCursorPos(&mut point) } != 0).then_some(point);
+        let index = focus_index(pending.iter().map(|(_, frame, _)| *frame), cursor);
+        let Some((target, _, _)) = pending.get(index) else {
+            return false;
+        };
+        let Ok(Some(hwnd)) = target.update(cx, |_, window, _| window_handle(window)) else {
+            return false;
+        };
+        // SAFETY: Only activate this UI thread's own live overlay. GPUI's
+        // activate_window would reapply the original uncalibrated bounds.
+        // Don't retry a refused foreground request over another application.
+        unsafe {
+            if SetForegroundWindow(hwnd) == 0 && GetForegroundWindow().is_null() {
+                SetActiveWindow(hwnd);
+            }
+        }
+        true
+    }
+
+    fn present(
         handle: WindowHandle<Self>,
         frame: OverlayGeometry,
         image: Arc<RenderImage>,
@@ -118,7 +179,9 @@ impl OcrOverlayWindow {
                             return false;
                         }
                         view.frame = Some(image);
-                        cx.notify();
+                        // Install hitboxes at the calibrated size before input
+                        // can arrive, even if the hidden window never painted.
+                        window.defer(cx, |window, cx| window.draw(cx).clear());
                         true
                     })
                     .unwrap_or(false);
@@ -127,12 +190,46 @@ impl OcrOverlayWindow {
         false
     }
 
+    pub(super) fn has_input_focus(window: &Window) -> bool {
+        // SAFETY: Query only the UI thread's own input focus. During activation
+        // Windows can briefly have no foreground HWND. Never override a known
+        // foreground window on another monitor or in another application.
+        window_handle(window).is_some_and(|hwnd| unsafe {
+            let foreground = GetForegroundWindow();
+            foreground == hwnd || (foreground.is_null() && GetFocus() == hwnd)
+        })
+    }
+
     pub(super) fn still_aligned(&self, window: &Window) -> bool {
         !self.native_placed
             || self
                 .geometry
                 .is_some_and(|frame| window_handle(window).is_some_and(|hwnd| aligned(hwnd, frame)))
     }
+}
+
+#[test]
+fn focus_follows_physical_cursor_across_mixed_dpi_monitors() {
+    let left = OverlayGeometry {
+        origin: (-2560, -240),
+        size: (2560, 1440),
+        scale: 1.5,
+    };
+    let right = OverlayGeometry {
+        origin: (0, 0),
+        size: (1920, 1080),
+        scale: 1.0,
+    };
+    let choose = |cursor| focus_index([right, left].into_iter(), cursor);
+    assert_eq!(choose(Some(POINT { x: -2560, y: -240 })), 1);
+    assert_eq!(choose(Some(POINT { x: -1, y: 1199 })), 1);
+    assert_eq!(choose(Some(POINT { x: -1, y: 1200 })), 0);
+    assert_eq!(choose(Some(POINT { x: 0, y: 0 })), 0);
+    assert_eq!(choose(None), 0);
+    assert_eq!(
+        focus_index([left, right].into_iter(), Some(POINT { x: 0, y: 0 })),
+        1
+    );
 }
 
 #[test]

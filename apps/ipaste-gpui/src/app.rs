@@ -777,6 +777,7 @@ pub fn open_ocr_result_window(
 pub(crate) fn overlay_options(
     bounds: Bounds<Pixels>,
     display_id: Option<DisplayId>,
+    ready: bool,
 ) -> WindowOptions {
     // Windows uses the primary monitor to validate the initial bounds unless
     // the monitor id is explicitly passed to the platform window constructor.
@@ -785,8 +786,8 @@ pub(crate) fn overlay_options(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         kind: WindowKind::PopUp,
         titlebar: None,
-        focus: true,
-        show: true,
+        focus: ready,
+        show: ready,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -798,6 +799,7 @@ pub(crate) fn overlay_options(
 ///
 /// `bounds` 为该显示器的逻辑窗口边界；`display_id` 记录在窗口的 `display_id` 字段上，
 /// 调用方可据此（或在 sink 闭包中捕获）区分多显示器结果。返回 `None` 表示窗口创建失败。
+/// Windows 上未传入冻结帧时先隐藏窗口，等所有屏幕校准完毕再统一显示。
 ///
 /// 注意：遮罩窗不会自行关闭，调用方需在收到 `OverlayOutcome` 后调用
 /// `handle.update(cx, |_, window, _| window.remove_window())` 关闭对应窗口。
@@ -814,7 +816,7 @@ pub fn open_overlay_window(
             return None;
         }
     }
-    let options = overlay_options(bounds, display_id);
+    let options = overlay_options(bounds, display_id, !cfg!(windows) || frame.is_some());
     let Ok(handle) = cx.open_window(options, move |window, cx| {
         cx.new(|cx| OcrOverlayWindow::new(frame, Some(sink), window, cx))
     }) else {
@@ -836,8 +838,11 @@ fn overlay_options_bind_the_display_before_window_creation(cx: &mut gpui::TestAp
             gpui::point(px(-2048.), px(-96.)),
             size(px(2048.), px(1152.)),
         );
-        let options = overlay_options(bounds, Some(id));
+        let options = overlay_options(bounds, Some(id), true);
         assert_eq!(options.display_id, Some(id));
         assert_eq!(options.window_bounds.unwrap().get_bounds(), bounds);
+        assert!(options.show && options.focus);
+        let pending = overlay_options(bounds, Some(id), false);
+        assert!(!pending.show && !pending.focus);
     });
 }

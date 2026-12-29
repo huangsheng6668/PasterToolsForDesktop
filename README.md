@@ -6,7 +6,7 @@
 
 一款常驻托盘的桌面剪贴板工具。按下 **Ctrl + Shift + V**，输入几个关键词，选中一条记录，按 **Enter** 就能粘贴回刚才的应用。macOS 使用 **⌘ + Shift + V**。
 
-[下载稳定版](https://github.com/huangsheng6668/PasterToolsForDesktop/releases/latest) · [1.0.1 发行说明](docs/releases/v1.0.1.md) · [反馈问题](https://github.com/huangsheng6668/PasterToolsForDesktop/issues) · [开发指南](AGENTS.md)
+[下载稳定版](https://github.com/huangsheng6668/PasterToolsForDesktop/releases/latest) · [1.0.2 发行说明](docs/releases/v1.0.2.md) · [反馈问题](https://github.com/huangsheng6668/PasterToolsForDesktop/issues) · [开发指南](AGENTS.md)
 
 ![PasterToolsForDesktop 主面板。左侧按类型筛选，中间浏览卡片，右侧预览选中的内容](design-system/ipaste/previews/wide.png)
 
@@ -29,7 +29,7 @@
 - **浏览与预览**　文字、网址、代码片段、颜色和图片有各自的卡片。选中卡片时，右侧预览会跟随变化。需要更多空间时可以收起预览，或打开独立查看窗口。
 - **保存常用内容**　把常用回复、命令或素材存入分类。分类保存内容快照，清理普通历史后仍能使用。
 - **添加备注**　选中条目后点「[备注](design-system/ipaste/previews/note.png)」，输入最多 80 个字符，按 Enter 保存，Esc 取消。清空后保存即可移除备注。历史记录和分类副本可以分别命名，支持按备注搜索，复制和粘贴仍使用原文。
-- **识别图片**　Windows 支持截图选区和图片文字识别，可按需安装本地模型。选择云端识别时，图片会发往你配置的服务。
+- **识别图片**　在 Windows 上按 **Ctrl + Shift + O**，截图浮层出现后直接拖选，按 **Esc** 可取消。可按需安装本地模型。选择云端识别时，图片会发往你配置的服务。
 - **发送到其他设备**　先核对配对信息，再向已配对的设备发送内容。也可以配置自己的云同步服务，同步支持的分类内容。
 
 | 操作 | Windows | macOS |

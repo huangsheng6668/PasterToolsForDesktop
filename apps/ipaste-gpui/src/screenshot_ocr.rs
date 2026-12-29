@@ -617,6 +617,8 @@ impl ScreenshotFlowView {
         let plan = plan_overlays(&refs, &rects);
         let flow = cx.entity();
         let async_cx = cx.to_async();
+        #[cfg(windows)]
+        let mut pending = Vec::new();
         for (display, plan) in displays.iter().zip(plan) {
             let Some(plan) = plan else {
                 // 没有匹配帧的显示器不打开遮罩窗
@@ -683,18 +685,28 @@ impl ScreenshotFlowView {
             self.overlays.push(handle);
             #[cfg(windows)]
             if native {
-                let flow = flow.downgrade();
-                cx.spawn(async move |_, cx| {
-                    if !OcrOverlayWindow::present(handle, geometry, image, cx) {
-                        let _ = flow.update(cx, |view, cx| {
-                            if view.selecting(session_id) {
-                                view.layout_changed(cx);
-                            }
-                        });
-                    }
-                })
-                .detach();
+                pending.push((handle, geometry, image));
             }
+        }
+        #[cfg(windows)]
+        if !pending.is_empty() {
+            // 在同一轮前台任务里就绪所有遮罩，避免后创建的窗口抢走鼠标所在屏的焦点。
+            cx.spawn(async move |flow, cx| {
+                if !flow
+                    .update(cx, |view, _| view.selecting(session_id))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                if !OcrOverlayWindow::present_all(pending, cx) {
+                    let _ = flow.update(cx, |view, cx| {
+                        if view.selecting(session_id) {
+                            view.layout_changed(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
         }
         if self.overlays.is_empty() {
             self.layout_changed(cx);

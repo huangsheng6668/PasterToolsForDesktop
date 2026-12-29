@@ -1,12 +1,10 @@
 //! Windows-only opt-in smoke test. No desktop pixels, clipboard, hotkeys or
 //! foreground activation. Each window stays hidden throughout the test.
 use super::*;
-use gpui::AppContext as _;
 use std::{cell::Cell, ptr};
 use windows_sys::Win32::{
     Foundation::LPARAM,
     Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
-    UI::WindowsAndMessaging::IsWindowVisible,
 };
 
 #[test]
@@ -45,18 +43,17 @@ fn hidden_native_overlay_fits_each_monitor_without_activation() {
                 size,
                 scale: f64::from(size.0) / f64::from(f32::from(bounds.size.width)),
             };
-            let mut options = crate::app::overlay_options(bounds, Some(display.id()));
-            options.show = false;
-            options.focus = false;
-            let handle = app
-                .open_window(options, move |window, app| {
-                    app.new(|cx| {
-                        let mut view = OcrOverlayWindow::new(None, None, window, cx);
-                        view.geometry = Some(geometry);
-                        view
-                    })
-                })
-                .expect("open hidden overlay");
+            let handle = crate::app::open_overlay_window(
+                app,
+                bounds,
+                Some(display.id()),
+                None,
+                Rc::new(|_| {}),
+            )
+            .expect("open hidden overlay");
+            handle
+                .update(app, |view, _, _| view.geometry = Some(geometry))
+                .unwrap();
             windows.push((handle, geometry));
         }
         app.spawn(async move |cx| {
@@ -72,8 +69,10 @@ fn hidden_native_overlay_fits_each_monitor_without_activation() {
                             // SAFETY: Query only the current, still-live test HWND.
                             unsafe { IsWindowVisible(hwnd) == 0 }
                         });
-                        let ok =
-                            hidden && !window.is_window_active() && view.layout_matches(window);
+                        let ok = hidden
+                            && !window.is_window_active()
+                            && !view.accepts_input(window)
+                            && view.layout_matches(window);
                         window.remove_window();
                         ok
                     })

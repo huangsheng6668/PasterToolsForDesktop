@@ -9,7 +9,7 @@ RequestExecutionLevel user
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "1.0.1"
+  !define VERSION "1.0.2"
 !endif
 !ifndef GPUI_EXE
   !define GPUI_EXE "target\x86_64-pc-windows-msvc\release\PasterToolsForDesktop.exe"
