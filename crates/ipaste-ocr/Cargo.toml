@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-ocr"
-version = "1.0.2"
+version = "1.0.3"
 description = "UI-independent OCR contracts, validation, installer, token splitting, and explicit cloud client for PasterToolsForDesktop."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"

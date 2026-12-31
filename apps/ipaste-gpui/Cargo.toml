@@ -1,6 +1,6 @@
 [package]
 name = "ipaste-gpui"
-version = "1.0.2"
+version = "1.0.3"
 description = "Native GPUI desktop entrypoint for PasterToolsForDesktop."
 authors = ["iPaste Contributors"]
 license = "Apache-2.0"
