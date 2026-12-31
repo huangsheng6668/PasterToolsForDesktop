@@ -175,6 +175,7 @@ pub struct Store {
 pub struct PanelSnapshot {
     pub page: ClipPage,
     pub categories: Vec<Category>,
+    pub category_counts: std::collections::HashMap<String, usize>,
     pub language: Language,
     pub panel_layout: PanelLayout,
     pub panel_open_behavior: PanelOpenBehavior,
@@ -1058,10 +1059,11 @@ impl Store {
             .lock()
             .map_err(|e| AppError::store(e.to_string()))?;
         let prefs = self.panel_preferences(&conn)?;
-        let (page, categories) = self.initial_content(&conn, prefs.retention_days)?;
+        let (page, listing) = self.initial_content(&conn, prefs.retention_days)?;
         Ok(PanelSnapshot {
             page,
-            categories,
+            categories: listing.categories,
+            category_counts: listing.counts,
             language: prefs.language,
             panel_layout: prefs.panel_layout,
             panel_open_behavior: prefs.panel_open_behavior,
@@ -1072,26 +1074,26 @@ impl Store {
         &self,
         conn: &Connection,
         retention_days: i64,
-    ) -> Result<(ClipPage, Vec<Category>), AppError> {
+    ) -> Result<(ClipPage, categories::CategoryListing), AppError> {
         self.prune_expired_with_conn(conn, retention_days)?;
         let read = conn
             .unchecked_transaction()
             .map_err(|e| AppError::store(e.to_string()))?;
         let page = self.history_page_with_conn(&read, 0, "", "all", |_| CLIP_PAGE_SIZE)?;
-        let categories = self.list_categories_with_conn(&read)?;
+        let categories = self.panel_categories_with_conn(&read)?;
         Ok((page, categories))
     }
 
     pub fn snapshot(&self) -> Result<CoreSnapshot, AppError> {
         let conn = self.connect()?;
         let settings = self.settings_masked_with_conn(&conn)?;
-        let (page, categories) = self.initial_content(&conn, settings.retention_days)?;
+        let (page, listing) = self.initial_content(&conn, settings.retention_days)?;
         let theme_preference = self.setting_value_with_conn(&conn, "theme_preference")?;
         let ocr_language_preference =
             self.setting_value_with_conn(&conn, "ocr_language_preference")?;
         Ok(CoreSnapshot {
             page,
-            categories,
+            categories: listing.categories,
             settings,
             theme_preference,
             ocr_language_preference,
@@ -2374,12 +2376,13 @@ mod settings_and_category_tests {
         assert_eq!(cat.name, "临时");
         let saved = store.list_category_items(&cat.id).unwrap();
         assert_eq!(saved.len(), 1);
-        store
-            .change_category(CategoryChange::Save {
+        let listing = store
+            .change_panel_category(CategoryChange::Save {
                 source: source.clone(),
                 category_id: cat.id.clone(),
             })
             .unwrap();
+        assert_eq!(listing.counts[&cat.id], 1, "重复保存不增加分类计数");
         assert_eq!(store.list_category_items(&cat.id).unwrap(), saved);
         assert_eq!(
             store
@@ -2391,6 +2394,7 @@ mod settings_and_category_tests {
         );
         store.delete_clip(&clip.id).unwrap();
         assert!(store.change_category(create(source)).is_err());
+        assert_eq!(store.panel_snapshot().unwrap().category_counts[&cat.id], 1);
         assert_eq!(store.list_category_items(&cat.id).unwrap(), saved);
         assert_eq!(store.list_categories().unwrap(), vec![cat]);
     }
@@ -2476,6 +2480,7 @@ mod settings_and_category_tests {
         conn.execute_batch("CREATE TRIGGER abort_tombstone BEFORE INSERT ON sync_tombstones BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
         assert!(store.delete_category_item(&cat.id, &saved.id).is_err());
         assert_eq!(favorites(), 1);
+        assert_eq!(store.panel_categories().unwrap().counts[&cat.id], 1);
         assert_eq!(
             store.list_category_items(&cat.id).unwrap(),
             vec![saved.clone()]
@@ -2485,6 +2490,7 @@ mod settings_and_category_tests {
         assert!(!store.delete_category_item(&cat.id, &saved.id).unwrap());
         assert_eq!(favorites(), 0);
         assert!(store.list_category_items(&cat.id).unwrap().is_empty());
+        assert_eq!(store.panel_categories().unwrap().counts[&cat.id], 0);
 
         let conn = store.connect().unwrap();
         let tombstone_count: i64 = conn

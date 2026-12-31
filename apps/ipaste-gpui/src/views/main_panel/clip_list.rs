@@ -43,6 +43,8 @@ pub struct ClipListViewport {
     pub has_more: bool,
     pub loading_more: bool,
     pub has_search: bool,
+    pub filtered_by_type: bool,
+    pub in_category: bool,
     pub show_row_paste: bool,
     pub zh: bool,
 }
@@ -70,8 +72,14 @@ pub fn render_clip_list<'a>(
     let has_search = viewport.has_search;
     let zh = viewport.zh;
     if loaded_count == 0 {
-        let empty_title = if has_search {
+        let empty_title = if has_search || viewport.filtered_by_type {
             strings.empty_search
+        } else if viewport.in_category {
+            if zh {
+                "此分类暂无内容"
+            } else {
+                "No saved items in this category"
+            }
         } else {
             strings.empty_history
         };
@@ -80,6 +88,18 @@ pub fn render_clip_list<'a>(
                 "按 Esc 清除关键词，或切换类型筛选"
             } else {
                 "Press Esc to clear filter or switch category"
+            }
+        } else if viewport.filtered_by_type {
+            if zh {
+                "切换到「全部」查看其他类型"
+            } else {
+                "Select All to see other types"
+            }
+        } else if viewport.in_category {
+            if zh {
+                "从历史中选择条目并存入此分类"
+            } else {
+                "Save items here from History"
             }
         } else if zh {
             "复制文本、代码、链接或图片后会自动出现在这里"

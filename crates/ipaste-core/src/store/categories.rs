@@ -1,5 +1,5 @@
 //! 分类编辑和快照保存。写入与返回的分类列表使用同一个事务。
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
@@ -7,6 +7,13 @@ use super::Store;
 use crate::error::AppError;
 use crate::model::Category;
 use crate::util::{clean_category_name, now};
+
+/// 主面板导航数据。数量是本地快照统计，不写入分类表或同步协议。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryListing {
+    pub categories: Vec<Category>,
+    pub counts: HashMap<String, usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipVersion {
@@ -63,6 +70,42 @@ impl Store {
     }
 
     pub fn change_category(&self, change: CategoryChange) -> Result<Vec<Category>, AppError> {
+        Ok(self.change_panel_category(change)?.categories)
+    }
+
+    pub fn panel_categories(&self) -> Result<CategoryListing, AppError> {
+        self.panel_categories_with_conn(&self.connect()?)
+    }
+
+    pub(super) fn panel_categories_with_conn(
+        &self,
+        conn: &Connection,
+    ) -> Result<CategoryListing, AppError> {
+        // 在已有的 category_id 复合索引上统计，不加载快照正文。
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, color, sort_order, created_at, updated_at,
+                        (SELECT COUNT(*) FROM category_items WHERE category_id = categories.id)
+                 FROM categories ORDER BY sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| AppError::store(e.to_string()))?;
+        let mut counts = HashMap::new();
+        let categories = stmt
+            .query_map([], |row| {
+                let category = super::map_category(row)?;
+                counts.insert(category.id.clone(), row.get(6)?);
+                Ok(category)
+            })
+            .map_err(|e| AppError::store(e.to_string()))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|e| AppError::store(e.to_string()))?;
+        Ok(CategoryListing { categories, counts })
+    }
+
+    pub fn change_panel_category(
+        &self,
+        change: CategoryChange,
+    ) -> Result<CategoryListing, AppError> {
         self.category_transaction(|conn| {
             match change {
                 CategoryChange::Create {
@@ -139,7 +182,7 @@ impl Store {
                     }
                 }
             }
-            self.list_categories_with_conn(conn)
+            self.panel_categories_with_conn(conn)
         })
     }
 }

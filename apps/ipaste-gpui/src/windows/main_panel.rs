@@ -48,7 +48,7 @@ use crate::views::main_panel::search_bar::{render_search_bar, SearchBarAction, S
 use crate::views::main_panel::toast::{render_error_banner, render_toast};
 use crate::views::main_panel::type_filter::{render_type_filter, TypeFilterCounts};
 use crate::windows::update_dialog::BeforeInstallHook;
-use ipaste_core::store::categories::CategoryChange;
+use ipaste_core::store::categories::{CategoryChange, CategoryListing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPageAdvance {
@@ -284,6 +284,7 @@ impl MainPanelWindow {
         let search_input = cx.new(|cx| {
             let mut input = TextInputWindow::new(window, cx);
             input.set_close_window_on_escape(false);
+            input.set_propagate_empty_arrows(true);
             input.set_embedded(true);
             input.set_placeholder(strings_for(Language::ZhCn).search_placeholder);
             input
@@ -529,7 +530,14 @@ impl MainPanelWindow {
                     panel.language = snap.language;
                     let loaded_count = snap.page.clips.len();
                     if panel.category_ui.epoch == category_epoch {
-                        panel.apply_categories(snap.categories, window, cx);
+                        panel.apply_categories(
+                            CategoryListing {
+                                categories: snap.categories,
+                                counts: snap.category_counts,
+                            },
+                            window,
+                            cx,
+                        );
                     }
                     panel.dispatch(
                         PanelEvent::HistoryPageLoaded {
@@ -673,9 +681,13 @@ impl MainPanelWindow {
         ) {
             self.deferred_selection = None;
         }
-        let categories_loaded = matches!(event, PanelEvent::CategoriesLoaded { .. });
+        // 分类内容加载后会重新显示操作按钮，标签栏的可用宽度也会改变。
+        let rail_changed = matches!(
+            event,
+            PanelEvent::CategoriesLoaded { .. } | PanelEvent::CategoryItemsLoaded { .. }
+        );
         let effects = reduce_panel(&mut self.state, event);
-        if categories_loaded || self.state.collection != prev_collection {
+        if rail_changed || self.state.collection != prev_collection {
             self.sync_category_scroll();
         }
         if self.state.collection != prev_collection {
@@ -938,12 +950,18 @@ impl MainPanelWindow {
                 request_id,
                 category_id,
                 search,
+                type_filter,
             } => {
                 self.clear_inactive_search(&search, cx);
                 let Some(cmds) = self.commands.clone() else {
                     return;
                 };
-                let task = cmds.search_category_items(request_id, category_id.clone(), search);
+                let task = cmds.search_category_items(
+                    request_id,
+                    category_id.clone(),
+                    search,
+                    type_filter,
+                );
                 cx.spawn(async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update(cx, |panel, cx| match outcome {
@@ -954,11 +972,11 @@ impl MainPanelWindow {
                             panel.pending_page_advance = None;
                             cx.notify();
                         }
-                        Ok(Some(items)) => {
+                        Ok(Some(result)) => {
                             let event = PanelEvent::CategoryItemsLoaded {
                                 request_id,
                                 category_id,
-                                items,
+                                result,
                             };
                             if refreshing {
                                 panel.apply_refresh(event, cx);
@@ -1061,10 +1079,7 @@ impl MainPanelWindow {
                 cx.spawn_in(window, async move |this, cx| {
                     let outcome = task.await;
                     let _ = this.update_in(cx, |panel, window, cx| match outcome {
-                        Ok(true) if request_id != panel.state.search_request_id => {
-                            panel.dispatch_and_run(PanelEvent::Refresh, window, cx);
-                        }
-                        Ok(true) => {
+                        Ok(true) if request_id == panel.state.search_request_id => {
                             panel.dispatch(PanelEvent::RowRemoved { id }, cx);
                             panel.clamp_scroll_anchor();
                             panel.maybe_trigger_load_more(window, cx);
@@ -1076,7 +1091,12 @@ impl MainPanelWindow {
                             };
                             panel.dispatch(PanelEvent::ActionToast(message.to_string()), cx);
                         }
-                        Ok(false) => panel.dispatch_and_run(PanelEvent::Refresh, window, cx),
+                        Ok(_) => {
+                            if snapshot {
+                                panel.reload_categories(window, cx);
+                            }
+                            panel.dispatch_and_run(PanelEvent::Refresh, window, cx);
+                        }
                         Err(err) => {
                             panel.dispatch(PanelEvent::ActionToast(err.to_string()), cx);
                         }
@@ -1463,15 +1483,16 @@ impl MainPanelWindow {
             self.category_key_down(ev, window, cx);
             return;
         }
-        let (is_search_target, has_search_selection, is_composing) = {
+        let pctx = {
             let input = self.search_input.read(cx);
-            (
-                input.focus_handle(cx).is_focused(window),
-                input.has_selection(),
-                input.is_composing(),
-            )
+            PanelContext {
+                is_search_target: input.focus_handle(cx).is_focused(window),
+                has_search_query: !input.text().is_empty(),
+                has_search_selection: input.has_selection(),
+                is_composing: input.is_composing(),
+            }
         };
-        if is_composing {
+        if pctx.is_composing {
             return;
         }
 
@@ -1550,7 +1571,7 @@ impl MainPanelWindow {
         }
 
         // 搜索框聚焦时，这些键由输入框处理，不应再执行外层列表动作。
-        if is_search_target
+        if pctx.is_search_target
             && (key_str.eq_ignore_ascii_case("escape")
                 || key_str.eq_ignore_ascii_case("esc")
                 || key_str.eq_ignore_ascii_case("enter")
@@ -1568,15 +1589,9 @@ impl MainPanelWindow {
             alt: mods.alt,
             shift: mods.shift,
         };
-        let pctx = PanelContext {
-            is_search_target,
-            has_search_query: !self.state.search_text.is_empty(),
-            has_search_selection,
-            is_composing,
-        };
         if let Some(mut cmd) = command_for(&ke, pctx) {
-            // Search keeps linear movement because left/right belong to the caret.
-            if !is_search_target
+            // 输入搜索词时仍可用上下键逐条浏览；空搜索框与卡片区共用网格导航。
+            if !pctx.editing_search_text()
                 && self.geometry.columns > 1
                 && matches!(key_str, "up" | "down" | "arrowup" | "arrowdown")
             {
@@ -1778,6 +1793,8 @@ impl Render for MainPanelWindow {
                 has_more,
                 loading_more: self.state.loading_more,
                 has_search: !self.state.search_text.is_empty(),
+                filtered_by_type: self.state.active_filter() != crate::search::TypeFilter::All,
+                in_category: matches!(self.state.collection, PanelCollection::Category { .. }),
                 zh,
             },
             strings,
@@ -1846,15 +1863,23 @@ impl Render for MainPanelWindow {
         );
         self.last_rendered_row_count = rendered_count;
 
-        let mut filters = matches!(self.state.collection, PanelCollection::History).then(|| {
+        let filter_counts = match self.state.collection {
+            PanelCollection::History => TypeFilterCounts {
+                all: self.state.page.all_count,
+                text: self.state.page.text_count,
+                image: self.state.page.image_count,
+            },
+            PanelCollection::Category { .. } => TypeFilterCounts {
+                all: self.state.category_type_counts.total,
+                text: self.state.category_type_counts.text,
+                image: self.state.category_type_counts.image,
+            },
+        };
+        let mut filters = Some(
             render_type_filter(
-                self.state.type_filter,
+                self.state.active_filter(),
                 list_width,
-                TypeFilterCounts {
-                    all: self.state.page.all_count,
-                    text: self.state.page.text_count,
-                    image: self.state.page.image_count,
-                },
+                filter_counts,
                 strings,
                 if expanded_rail {
                     ThemeTokens::dark()
@@ -1869,8 +1894,8 @@ impl Render for MainPanelWindow {
                     });
                 },
             )
-            .into_any_element()
-        });
+            .into_any_element(),
+        );
         let (tools, search_bar) = render_search_bar(
             SearchBarState {
                 input: self.search_input.clone(),
@@ -1961,6 +1986,7 @@ impl Render for MainPanelWindow {
                     active: &self.state.collection,
                     source: self.state.selected_source(),
                     history_count: self.state.page.all_count,
+                    category_totals: &self.state.category_totals,
                     scroll: &self.category_ui.rail,
                     compact: content_width < 470.,
                     zh,

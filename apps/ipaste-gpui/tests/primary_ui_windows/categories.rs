@@ -4,6 +4,7 @@ use ipaste_core::model::{CollectionKind, Language};
 use ipaste_core::store::categories::CategoryChange;
 use ipaste_gpui::app::start_preview_context;
 use ipaste_gpui::main_panel_state::PanelCollection;
+use ipaste_gpui::search::{TypeCounts, TypeFilter};
 
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     redraw(cx);
@@ -174,6 +175,92 @@ fn clip_note_retries_invalid_input_and_clears_without_deleting_history(cx: &mut 
 }
 
 #[gpui::test]
+fn category_totals_and_search_counts_stay_independent_of_type_selection(cx: &mut TestAppContext) {
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let id = commands.list_categories().recv().unwrap()[0].id.clone();
+    let png = include_bytes!("../../../../assets/icons/32x32.png");
+    let image = commands
+        .insert_image_clip(png.to_vec(), 32, 32)
+        .recv()
+        .unwrap();
+    let saved = commands
+        .save_clip_to_category(image.id, id.clone())
+        .recv()
+        .unwrap();
+    let (panel, win) =
+        cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
+    let wait = |win: &mut VisualTestContext| {
+        wait_for_condition(win, |v| v.read(|a| !panel.read(a).state.loading));
+    };
+    wait(win);
+    win.simulate_keystrokes("ctrl-g");
+    wait(win);
+    win.simulate_keystrokes("ctrl-2");
+    wait(win);
+    let both = TypeCounts {
+        total: 2,
+        text: 1,
+        image: 1,
+    };
+    win.read(|a| {
+        let state = &panel.read(a).state;
+        assert_eq!(state.active_filter(), TypeFilter::All);
+        assert_eq!(state.category_totals[&id], 2);
+        assert_eq!(state.category_type_counts, both);
+        assert_eq!(state.row_count(), 2);
+    });
+    for width in [420., 720.] {
+        win.simulate_resize(size(px(width), px(620.)));
+        redraw(win);
+        let tab = win.debug_bounds("category-active").unwrap();
+        let badge = win.debug_bounds("category-active-count").unwrap();
+        assert!(tab.left() < badge.left() && badge.right() <= tab.right());
+        assert!(badge.right() <= win.debug_bounds("clip-note").unwrap().left());
+    }
+    click(win, "filter-2");
+    wait(win);
+    win.read(|a| {
+        let state = &panel.read(a).state;
+        assert_eq!(state.active_filter(), TypeFilter::Image);
+        assert_eq!(state.category_type_counts, both);
+        assert_eq!(state.visible_ids(), vec![saved.id]);
+    });
+    win.simulate_keystrokes("ctrl-f");
+    win.simulate_input("中文示例");
+    wait_for_condition(win, |v| {
+        v.read(|a| {
+            let state = &panel.read(a).state;
+            !state.loading && state.search_text == "中文示例" && state.row_count() == 0
+        })
+    });
+    win.read(|a| {
+        let state = &panel.read(a).state;
+        assert_eq!(state.category_totals[&id], 2);
+        assert_eq!(
+            state.category_type_counts,
+            TypeCounts {
+                total: 1,
+                text: 1,
+                image: 0
+            }
+        );
+    });
+    win.simulate_keystrokes("ctrl-g");
+    wait(win);
+    assert_eq!(win.read(|a| panel.read(a).state.row_count()), 1);
+    win.simulate_keystrokes("ctrl-1");
+    wait(win);
+    assert_eq!(
+        win.read(|a| panel.read(a).state.active_filter()),
+        TypeFilter::Text
+    );
+}
+
+#[gpui::test]
 fn category_save_new_and_remove_only_the_snapshot(cx: &mut TestAppContext) {
     cx.update(ipaste_gpui::bind_keys);
     let dir = tempfile::tempdir().unwrap();
@@ -204,6 +291,10 @@ fn category_save_new_and_remove_only_the_snapshot(cx: &mut TestAppContext) {
     let category = commands.list_categories().recv().unwrap().pop().unwrap();
     assert_eq!(category.name, "资料");
     assert_eq!(category.color, "#DB2777");
+    assert_eq!(
+        vcx.read(|a| view.read(a).state.category_totals[&category.id]),
+        1
+    );
     let saved = commands
         .list_category_items(category.id.clone())
         .recv()
@@ -218,6 +309,11 @@ fn category_save_new_and_remove_only_the_snapshot(cx: &mut TestAppContext) {
     click(vcx, "category-remove");
     wait_for_condition(vcx, |v| {
         v.read(|a| view.read(a).state.category_items.is_empty())
+    });
+    vcx.read(|a| {
+        let state = &view.read(a).state;
+        assert_eq!(state.category_totals[&category.id], 0);
+        assert_eq!(state.category_type_counts, TypeCounts::default());
     });
     assert!(commands
         .list_category_items(category.id)
@@ -422,6 +518,14 @@ fn category_rail_scrolls_to_long_active_tab_beyond_eight(cx: &mut TestAppContext
             .recv()
             .unwrap();
     }
+    let snapshot = commands.snapshot().recv().unwrap();
+    commands
+        .save_clip_to_category(
+            snapshot.page.clips[0].id.clone(),
+            snapshot.categories.last().unwrap().id.clone(),
+        )
+        .recv()
+        .unwrap();
     let (view, vcx) =
         cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands.clone()), w, cx));
     wait_for_condition(vcx, |v| v.read(|a| !view.read(a).state.loading));
@@ -458,9 +562,19 @@ fn category_rail_scrolls_to_long_active_tab_beyond_eight(cx: &mut TestAppContext
             }
     }));
     let active = vcx.debug_bounds("category-active").expect("last tab");
-    let manage = vcx.debug_bounds("category-manage").unwrap();
+    let badge = vcx
+        .debug_bounds("category-active-count")
+        .expect("last count");
+    let note = vcx.debug_bounds("clip-note").unwrap();
     assert!(
-        active.left() > px(0.) && active.right() <= manage.left(),
-        "{active:?} {manage:?}"
+        active.left() > px(0.) && badge.right() <= active.right() && active.right() <= note.left(),
+        "{active:?} {badge:?} {note:?}"
     );
+    // 保持相同的选中项，仅缩小窗口也要让末尾分类的数字保持可见。
+    vcx.simulate_resize(size(px(960.), px(480.)));
+    redraw(vcx);
+    vcx.simulate_resize(size(px(420.), px(480.)));
+    redraw(vcx);
+    let badge = vcx.debug_bounds("category-active-count").unwrap();
+    assert!(badge.right() <= vcx.debug_bounds("clip-note").unwrap().left());
 }

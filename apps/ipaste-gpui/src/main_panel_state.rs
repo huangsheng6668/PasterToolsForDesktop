@@ -10,9 +10,10 @@
 use ipaste_core::model::{
     Category, CategoryHitGroup, CategoryItem, ClipItem, ClipPage, SearchResult,
 };
+use ipaste_core::store::categories::CategoryListing;
 
 use crate::keyboard::PanelCommand;
-use crate::search::TypeFilter;
+use crate::search::{CategoryResults, TypeCounts, TypeFilter};
 
 pub(crate) const HISTORY_PAGE_LIMIT: usize = 80;
 
@@ -42,12 +43,17 @@ pub struct QuickPreviewState {
 pub struct MainPanelState {
     pub search_text: String,
     pub search_request_id: u64,
+    /// 历史页固定保留的筛选，当前页的筛选由 active_filter 决定。
     pub type_filter: TypeFilter,
     pub collection: PanelCollection,
     pub selected_id: Option<String>,
     pub page: ClipPage,
     pub fallback_groups: Vec<CategoryHitGroup>,
     pub categories: Vec<Category>,
+    /// 导航徽标始终显示完整分类总数，分段计数则跟随当前分类的搜索结果。
+    pub category_totals: std::collections::HashMap<String, usize>,
+    pub category_filter: TypeFilter,
+    pub category_type_counts: TypeCounts,
     pub category_items: Vec<CategoryItem>,
     pub category_order: Vec<String>,
     pub scroll_anchor: usize,
@@ -80,6 +86,9 @@ impl Default for MainPanelState {
             },
             fallback_groups: Vec::new(),
             categories: Vec::new(),
+            category_totals: Default::default(),
+            category_filter: TypeFilter::All,
+            category_type_counts: TypeCounts::default(),
             category_items: Vec::new(),
             category_order: Vec::new(),
             scroll_anchor: 0,
@@ -97,6 +106,13 @@ impl Default for MainPanelState {
 }
 
 impl MainPanelState {
+    pub fn active_filter(&self) -> TypeFilter {
+        match self.collection {
+            PanelCollection::History => self.type_filter,
+            PanelCollection::Category { .. } => self.category_filter,
+        }
+    }
+
     /// 按当前可见视图顺序派生渲染 ID 列表（唯一权威来源，绝不存双份索引）。
     pub fn visible_ids(&self) -> Vec<String> {
         match &self.collection {
@@ -195,10 +211,10 @@ pub enum PanelEvent {
     CategoryItemsLoaded {
         request_id: u64,
         category_id: String,
-        items: Vec<CategoryItem>,
+        result: CategoryResults,
     },
     CategoriesLoaded {
-        categories: Vec<Category>,
+        listing: CategoryListing,
     },
     ClipCapturedAtTop {
         clip: ClipItem,
@@ -247,6 +263,7 @@ pub enum PanelEffect {
         request_id: u64,
         category_id: String,
         search: String,
+        type_filter: TypeFilter,
     },
     FocusSearchInput,
     HidePanel,
@@ -292,6 +309,7 @@ fn query_current(state: &mut MainPanelState) -> Vec<PanelEffect> {
             request_id,
             category_id: id.clone(),
             search,
+            type_filter: state.category_filter,
         },
     }]
 }
@@ -343,13 +361,13 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             Vec::new()
         }
         PanelEvent::SetTypeFilter(filter) => {
-            if state.type_filter == filter {
+            if state.active_filter() == filter {
                 return Vec::new();
             }
-            if !matches!(state.collection, PanelCollection::History) {
-                return Vec::new();
+            match state.collection {
+                PanelCollection::History => state.type_filter = filter,
+                PanelCollection::Category { .. } => state.category_filter = filter,
             }
-            state.type_filter = filter;
             query_current(state)
         }
         PanelEvent::Command(cmd) => reduce_command(state, cmd),
@@ -418,7 +436,7 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
         PanelEvent::CategoryItemsLoaded {
             request_id,
             category_id,
-            items,
+            result,
         } => {
             if request_id < state.search_request_id {
                 return Vec::new();
@@ -429,14 +447,16 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
             let prev_idx = state.selected_index();
             state.loading = false;
             state.error = None;
-            state.category_items = items;
+            state.category_items = result.items;
+            state.category_type_counts = result.counts;
             state.reconcile_selection(prev_idx);
             Vec::new()
         }
-        PanelEvent::CategoriesLoaded { categories } => {
+        PanelEvent::CategoriesLoaded { listing } => {
             state.drag = None;
-            state.category_order = categories.iter().map(|c| c.id.clone()).collect();
-            state.categories = categories;
+            state.category_order = listing.categories.iter().map(|c| c.id.clone()).collect();
+            state.categories = listing.categories;
+            state.category_totals = listing.counts;
             // 若当前所选分类已被删除，回退到历史
             if let PanelCollection::Category { ref id } = state.collection {
                 if !state.categories.iter().any(|c| c.id == *id) {
@@ -502,6 +522,26 @@ pub fn reduce_panel(state: &mut MainPanelState, event: PanelEvent) -> Vec<PanelE
                     state.page.image_count = state.page.image_count.saturating_sub(1);
                 } else {
                     state.page.text_count = state.page.text_count.saturating_sub(1);
+                }
+            }
+            // 同一快照也可能来自历史搜索回退。删除时只扣它所属分类的徽标。
+            if let Some(item) = state
+                .category_items
+                .iter()
+                .chain(state.fallback_groups.iter().flat_map(|g| &g.items))
+                .find(|i| i.id == id)
+            {
+                if let Some(total) = state.category_totals.get_mut(&item.category_id) {
+                    *total = total.saturating_sub(1);
+                }
+                if matches!(state.collection, PanelCollection::Category { .. }) {
+                    let counts = &mut state.category_type_counts;
+                    counts.total = counts.total.saturating_sub(1);
+                    if item.clip_type == "image" {
+                        counts.image = counts.image.saturating_sub(1);
+                    } else {
+                        counts.text = counts.text.saturating_sub(1);
+                    }
                 }
             }
             state.category_items.retain(|i| i.id != id);
@@ -731,7 +771,7 @@ fn reduce_command(state: &mut MainPanelState, cmd: PanelCommand) -> Vec<PanelEff
         }
         PanelCommand::ToggleType { delta } => reduce_panel(
             state,
-            PanelEvent::SetTypeFilter(state.type_filter.cycle(delta)),
+            PanelEvent::SetTypeFilter(state.active_filter().cycle(delta)),
         ),
         PanelCommand::CycleCategory { delta } => {
             let total_tabs = 1 + state.category_order.len();
@@ -772,6 +812,8 @@ fn select_tab_by_index(state: &mut MainPanelState, index: usize) -> Vec<PanelEff
     if collection != state.collection {
         state.selected_id = None;
         state.category_items.clear();
+        state.category_filter = TypeFilter::All;
+        state.category_type_counts = TypeCounts::default();
         state.scroll_anchor = 0;
     }
     state.collection = collection;

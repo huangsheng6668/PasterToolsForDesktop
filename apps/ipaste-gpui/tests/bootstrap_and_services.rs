@@ -363,9 +363,14 @@ fn history_and_search_drop_obsolete_work_across_query_kinds() {
     assert!(history(12).is_some());
     assert!(search(11).is_none(), "stale search after clearing");
     let category = |id| {
-        cmds.search_category_items(id, "saved".into(), "test".into())
-            .recv()
-            .unwrap()
+        cmds.search_category_items(
+            id,
+            "saved".into(),
+            "test".into(),
+            ipaste_gpui::search::TypeFilter::All,
+        )
+        .recv()
+        .unwrap()
     };
     assert!(category(14).is_some());
     assert!(history(13).is_none());

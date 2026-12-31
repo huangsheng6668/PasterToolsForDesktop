@@ -54,6 +54,12 @@ pub struct PanelContext {
     pub is_composing: bool,
 }
 
+impl PanelContext {
+    pub(crate) fn editing_search_text(self) -> bool {
+        self.is_search_target && (self.has_search_query || self.has_search_selection)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelCommand {
     Move { delta: i32 },
@@ -101,7 +107,7 @@ pub fn command_for(event: &KeyEvent, ctx: PanelContext) -> Option<PanelCommand> 
         return Some(PanelCommand::FocusSearch);
     }
 
-    // Ctrl/Cmd+G / Shift+Ctrl/Cmd+G：循环切换历史类型筛选
+    // Ctrl/Cmd+G / Shift+Ctrl/Cmd+G：循环切换当前视图的类型筛选
     if event.has_primary_modifier() && !event.alt && key_lower == "g" {
         return Some(PanelCommand::ToggleType {
             delta: if event.shift { -1 } else { 1 },
@@ -151,25 +157,17 @@ pub fn command_for(event: &KeyEvent, ctx: PanelContext) -> Option<PanelCommand> 
         };
     }
 
-    // 方向键与翻页键：搜索框内仅接管上下与 PageUp/PageDown，左右放行给光标移动
+    // 空搜索框支持四向导航；编辑搜索词时左右键留给光标。
     match key_lower.as_str() {
         "arrowdown" | "down" => Some(PanelCommand::Move { delta: 1 }),
         "arrowup" | "up" => Some(PanelCommand::Move { delta: -1 }),
         "pagedown" | "page_down" => Some(PanelCommand::PageMove { delta: 1 }),
         "pageup" | "page_up" => Some(PanelCommand::PageMove { delta: -1 }),
-        "arrowright" | "right" => {
-            if ctx.is_search_target {
-                None
-            } else {
-                Some(PanelCommand::Move { delta: 1 })
-            }
+        "arrowright" | "right" if !ctx.editing_search_text() => {
+            Some(PanelCommand::Move { delta: 1 })
         }
-        "arrowleft" | "left" => {
-            if ctx.is_search_target {
-                None
-            } else {
-                Some(PanelCommand::Move { delta: -1 })
-            }
+        "arrowleft" | "left" if !ctx.editing_search_text() => {
+            Some(PanelCommand::Move { delta: -1 })
         }
         // 已退役的动作快捷键（Ctrl/Cmd+K, E）均返回 None
         _ => None,
@@ -245,6 +243,8 @@ mod tests {
             KeyEvent::new("Escape"),
             KeyEvent::new(" "),
             KeyEvent::new("ArrowDown"),
+            KeyEvent::new("ArrowLeft"),
+            KeyEvent::new("ArrowRight"),
             KeyEvent::new("Tab"),
             KeyEvent::new("1").with_primary(false),
             KeyEvent::new("f").with_primary(true),
@@ -286,8 +286,36 @@ mod tests {
             command_for(&KeyEvent::new("ArrowDown"), search_ctx),
             Some(PanelCommand::Move { delta: 1 })
         );
-        assert_eq!(command_for(&KeyEvent::new("ArrowLeft"), search_ctx), None);
-        assert_eq!(command_for(&KeyEvent::new("ArrowRight"), search_ctx), None);
+        for (key, delta) in [
+            ("left", -1),
+            ("right", 1),
+            ("ArrowLeft", -1),
+            ("ArrowRight", 1),
+        ] {
+            assert_eq!(
+                command_for(&KeyEvent::new(key), search_ctx),
+                Some(PanelCommand::Move { delta })
+            );
+        }
+    }
+
+    #[test]
+    fn editing_search_keeps_horizontal_arrows_for_the_caret() {
+        for (has_search_query, has_search_selection) in [(true, false), (false, true), (true, true)]
+        {
+            let ctx = PanelContext {
+                is_search_target: true,
+                has_search_query,
+                has_search_selection,
+                ..Default::default()
+            };
+            assert_eq!(command_for(&KeyEvent::new("left"), ctx), None);
+            assert_eq!(command_for(&KeyEvent::new("right"), ctx), None);
+            assert_eq!(
+                command_for(&KeyEvent::new("down"), ctx),
+                Some(PanelCommand::Move { delta: 1 })
+            );
+        }
     }
 
     #[test]

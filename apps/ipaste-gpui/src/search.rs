@@ -99,11 +99,28 @@ pub(crate) fn matches_normalized(item: &SearchItem<'_>, query: &str) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TypeCounts {
     pub total: usize,
     pub text: usize,
     pub image: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryResults {
+    pub items: Vec<CategoryItem>,
+    pub counts: TypeCounts,
+}
+
+impl CategoryResults {
+    /// 输入为搜索命中的分类快照，切换类型只缩小列表，保留各个分段的计数。
+    pub fn filter(mut items: Vec<CategoryItem>, filter: TypeFilter) -> Self {
+        let counts = count_by_type(items.iter().map(Into::into), "", TypeFilter::All);
+        if filter != TypeFilter::All {
+            items.retain(|item| matches_type(&item.clip_type, filter));
+        }
+        Self { items, counts }
+    }
 }
 
 pub fn count_by_type<'a>(

@@ -134,6 +134,7 @@ pub struct TextInputWindow {
     // A deactivated window can still have a logically focused field.
     last_activation: Option<bool>,
     close_window_on_escape: bool,
+    propagate_empty_arrows: bool,
     embedded: bool,
     multiline: bool,
     min_lines: usize,
@@ -207,6 +208,7 @@ impl TextInputWindow {
             is_selecting: false,
             last_activation: None,
             close_window_on_escape: false,
+            propagate_empty_arrows: false,
             embedded: true,
             multiline: false,
             min_lines: 1,
@@ -220,6 +222,11 @@ impl TextInputWindow {
     /// 配置非组合态下按 Escape 是否直接关闭宿主窗口（主面板内应设为 `false` 并监听 `EscapePressed`）。
     pub fn set_close_window_on_escape(&mut self, enabled: bool) {
         self.close_window_on_escape = enabled;
+    }
+
+    /// 主面板搜索框为空时，把左右键交给宿主导航。其他输入框仍自行处理。
+    pub(crate) fn set_propagate_empty_arrows(&mut self, enabled: bool) {
+        self.propagate_empty_arrows = enabled;
     }
 
     /// 启用嵌入式无边框外观（融入外层 Hairline 搜索胶囊或表单控件，自适应明暗主题）。
@@ -864,6 +871,10 @@ impl TextInputWindow {
         if self.is_composing() {
             return;
         }
+        if self.propagate_empty_arrows && self.content.is_empty() {
+            cx.propagate();
+            return;
+        }
         let target = if self.selected_range.is_empty() {
             self.previous_boundary(self.cursor_offset())
         } else {
@@ -875,6 +886,10 @@ impl TextInputWindow {
 
     fn on_move_right(&mut self, _: &MoveRight, _window: &mut Window, cx: &mut Context<Self>) {
         if self.is_composing() {
+            return;
+        }
+        if self.propagate_empty_arrows && self.content.is_empty() {
+            cx.propagate();
             return;
         }
         let target = if self.selected_range.is_empty() {

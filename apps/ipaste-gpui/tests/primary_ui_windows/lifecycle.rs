@@ -325,6 +325,93 @@ fn held_panel_shortcuts_do_not_resume_capture_or_toggle_layout_twice(cx: &mut Te
 }
 
 #[gpui::test]
+fn empty_search_navigates_history_and_category_cards_and_lists(cx: &mut TestAppContext) {
+    use gpui::{px, size, Focusable};
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let snapshot = commands.snapshot().recv().unwrap();
+    for clip in snapshot.page.clips.iter().take(4) {
+        commands
+            .save_clip_to_category(clip.id.clone(), snapshot.categories[0].id.clone())
+            .recv()
+            .unwrap();
+    }
+    let (panel, win) = cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands), w, cx));
+    win.simulate_resize(size(px(720.), px(620.)));
+    let selected = |win: &VisualTestContext| win.read(|a| panel.read(a).state.selected_index());
+    for category in [false, true] {
+        if category {
+            win.simulate_keystrokes("ctrl-2");
+        }
+        wait_for_condition(win, |v| v.read(|a| !panel.read(a).state.loading));
+        super::redraw(win);
+        win.update(|w, cx| {
+            let view = panel.read(cx);
+            assert!(view.search_input.read(cx).focus_handle(cx).is_focused(w));
+            assert_eq!(!view.state.category_items.is_empty(), category);
+        });
+        // 720px + 预览为两列，方向键各走一格应回到起点。
+        assert_eq!(selected(win), Some(0));
+        for (key, index) in [("right", 1), ("down", 3), ("left", 2), ("up", 0)] {
+            win.simulate_keystrokes(key);
+            assert_eq!(selected(win), Some(index), "{key}");
+        }
+        win.simulate_keystrokes("ctrl-b");
+        super::redraw(win);
+        for (key, index) in [("right", 1), ("down", 2), ("left", 1), ("up", 0)] {
+            win.simulate_keystrokes(key);
+            assert_eq!(selected(win), Some(index), "{key}");
+        }
+        win.simulate_keystrokes("ctrl-b");
+    }
+    app.shutdown();
+}
+
+#[gpui::test]
+fn horizontal_arrows_edit_search_and_do_not_navigate_during_ime_or_notes(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    cx.update(ipaste_gpui::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let app = start_preview_context(dir.path().to_owned()).unwrap();
+    let commands = app.commands();
+    commands.seed_demo_if_empty().recv().unwrap();
+    let (panel, win) = cx.add_window_view(|w, cx| MainPanelWindow::new(Some(commands), w, cx));
+    wait_for_condition(win, |v| v.read(|a| !panel.read(a).state.loading));
+    let input = win.read(|a| panel.read(a).search_input.clone());
+    let selected = |win: &VisualTestContext| win.read(|a| panel.read(a).state.selected_index());
+    win.update(|w, cx| {
+        input.update(cx, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "拼音", None, w, cx);
+        })
+    });
+    win.simulate_keystrokes("right");
+    assert!(win.read(|a| input.read(a).is_composing()));
+    assert_eq!(selected(win), Some(0));
+    win.simulate_keystrokes("escape f2");
+    super::redraw(win);
+    assert!(win.debug_bounds("note-input").is_some());
+    win.simulate_keystrokes("right");
+    assert_eq!(selected(win), Some(0));
+    win.simulate_keystrokes("escape");
+    super::redraw(win);
+    win.simulate_input("GPUI");
+    wait_for_condition(win, |v| v.read(|a| !panel.read(a).state.loading));
+    win.simulate_keystrokes("shift-left");
+    assert!(win.read(|a| input.read(a).has_selection()));
+    win.simulate_keystrokes("right");
+    assert!(!win.read(|a| input.read(a).has_selection()));
+    assert_eq!(selected(win), Some(0));
+    win.simulate_keystrokes("left");
+    assert_eq!(selected(win), Some(0));
+    win.simulate_input("X");
+    assert_eq!(win.read(|a| input.read(a).text().to_owned()), "GPUXI");
+    app.shutdown();
+}
+
+#[gpui::test]
 fn held_keys_navigate_the_list_without_deleting_or_opening_rows(cx: &mut TestAppContext) {
     use gpui::{point, px, size, Focusable, Modifiers};
     cx.update(ipaste_gpui::bind_keys);

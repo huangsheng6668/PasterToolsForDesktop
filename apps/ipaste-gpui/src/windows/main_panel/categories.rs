@@ -2,7 +2,7 @@ use gpui::{
     prelude::*, Context, Entity, Focusable, KeyDownEvent, ScrollHandle, Subscription, Window,
 };
 use ipaste_core::model::{Category, Language};
-use ipaste_core::store::categories::{CategoryChange, ClipVersion};
+use ipaste_core::store::categories::{CategoryChange, CategoryListing, ClipVersion};
 
 use super::MainPanelWindow;
 use crate::keyboard::PanelCommand;
@@ -79,12 +79,12 @@ impl MainPanelWindow {
 
     pub(super) fn apply_categories(
         &mut self,
-        categories: Vec<Category>,
+        listing: CategoryListing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let before = self.state.collection.clone();
-        self.dispatch(PanelEvent::CategoriesLoaded { categories }, cx);
+        self.dispatch(PanelEvent::CategoriesLoaded { listing }, cx);
         if self.state.collection != before {
             self.dispatch_and_run(PanelEvent::Refresh, window, cx);
         }
@@ -96,7 +96,7 @@ impl MainPanelWindow {
         };
         self.category_ui.epoch += 1;
         let epoch = self.category_ui.epoch;
-        let task = commands.list_categories();
+        let task = commands.panel_categories();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |panel, window, cx| {
@@ -104,7 +104,7 @@ impl MainPanelWindow {
                     return;
                 }
                 match result {
-                    Ok(categories) => panel.apply_categories(categories, window, cx),
+                    Ok(listing) => panel.apply_categories(listing, window, cx),
                     Err(err) => panel.category_error(err.to_string(), cx),
                 }
             });
@@ -159,16 +159,16 @@ impl MainPanelWindow {
             let _ = this.update_in(cx, |panel, window, cx| {
                 panel.category_ui.busy = false;
                 match result {
-                    Ok(categories) => {
+                    Ok(listing) => {
                         if let Some(page) = &mut panel.category_ui.page {
                             page.error = None;
                             page.editor = None;
                             if creating {
-                                page.cursor = categories.last().map(|cat| cat.id.clone());
+                                page.cursor = listing.categories.last().map(|cat| cat.id.clone());
                             }
                         }
                         if epoch == panel.category_ui.epoch {
-                            panel.apply_categories(categories, window, cx);
+                            panel.apply_categories(listing, window, cx);
                         }
                         if saving {
                             panel.close_categories(window, cx);

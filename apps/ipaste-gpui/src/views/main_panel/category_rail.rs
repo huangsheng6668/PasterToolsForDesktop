@@ -17,6 +17,7 @@ pub(crate) struct CategoryRail<'a> {
     pub active: &'a PanelCollection,
     pub source: Option<PanelCollection>,
     pub history_count: usize,
+    pub category_totals: &'a std::collections::HashMap<String, usize>,
     pub scroll: &'a gpui::ScrollHandle,
     pub zh: bool,
     pub compact: bool,
@@ -82,8 +83,21 @@ pub(crate) fn render_category_rail(
         .items_center()
         .gap(px(5.))
         .overflow_hidden()
-        .child(history_pill(
+        .when_some(selected, |el, index| {
+            // GPUI 在更新滚动区边界前处理 scroll_to_item。缩放或操作按钮出现时，
+            // 用新边界再定位一次，避免选中分类的数字被右侧按钮裁掉。
+            let scroll = rail.scroll.clone();
+            let previous_bounds = scroll.bounds();
+            el.on_children_prepainted(move |_, window, _| {
+                if scroll.bounds() != previous_bounds {
+                    scroll.scroll_to_item(index);
+                    window.request_animation_frame();
+                }
+            })
+        })
+        .child(collection_pill(
             strings.tab_history,
+            None,
             rail.history_count,
             history_active,
             theme,
@@ -101,9 +115,13 @@ pub(crate) fn render_category_rail(
                 .children(rail.categories.iter().enumerate().map(|(idx, cat)| {
                     let on_tab = on_action.clone();
                     let id = cat.id.clone();
-                    category_pill(
+                    collection_pill(
                         cat.name.clone(),
-                        rgba_from_hex(&cat.color).unwrap_or(theme.accent),
+                        Some(rgba_from_hex(&cat.color).unwrap_or(theme.accent)),
+                        rail.category_totals
+                            .get(&cat.id)
+                            .copied()
+                            .unwrap_or_default(),
                         selected == Some(idx),
                         theme,
                         move |window, cx| {
@@ -148,8 +166,9 @@ pub(crate) fn render_category_rail(
         ))
 }
 
-fn history_pill(
-    label: &'static str,
+fn collection_pill(
+    label: impl IntoElement,
+    dot_color: Option<Rgba>,
     count: usize,
     active: bool,
     theme: ThemeTokens,
@@ -161,6 +180,11 @@ fn history_pill(
         theme.text_2
     };
     let mut el = div()
+        .when(dot_color.is_some(), |el| {
+            el.min_w_0()
+                .max_w_full()
+                .when(active, |el| el.debug_selector(|| "category-active".into()))
+        })
         .h(px(26.))
         .px(px(9.))
         .rounded(px(6.))
@@ -186,15 +210,22 @@ fn history_pill(
             .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_1));
     }
 
+    el = match dot_color {
+        Some(color) => el.child(div().size(px(7.)).rounded_full().bg(color).flex_shrink_0()),
+        None => el.child(icon("clock", 12.0, fg)),
+    };
     el.on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
         cx.stop_propagation();
         on_click(window, cx);
     })
-    .child(icon("clock", 12.0, fg))
-    .child(label)
+    .child(div().min_w_0().max_w(px(110.)).truncate().child(label))
     .when(count > 0, |pill| {
         pill.child(
             div()
+                .flex_shrink_0()
+                .when(active && dot_color.is_some(), |el| {
+                    el.debug_selector(|| "category-active-count".into())
+                })
                 .px(px(4.))
                 .py(px(1.))
                 .rounded(px(4.))
@@ -214,56 +245,4 @@ fn history_pill(
                 .child(format_count_badge(count)),
         )
     })
-}
-
-fn category_pill(
-    label: String,
-    dot_color: Rgba,
-    active: bool,
-    theme: ThemeTokens,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let mut el = div()
-        .when(active, |el| el.debug_selector(|| "category-active".into()))
-        .h(px(26.))
-        .px(px(9.))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .border_1()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .flex_shrink_0()
-        .text_size(px(12.))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(if active {
-            theme.accent_strong
-        } else {
-            theme.text_2
-        });
-
-    if active {
-        el = el.bg(theme.accent_soft_2).border_color(transparent_black());
-    } else {
-        el = el
-            .border_color(transparent_black())
-            .hover(|s| s.bg(theme.surface_hover).text_color(theme.text_1));
-    }
-
-    el.on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-        cx.stop_propagation();
-        on_click(window, cx);
-    })
-    .child(
-        div()
-            .size(px(7.))
-            .rounded_full()
-            .bg(dot_color)
-            .flex_shrink_0(),
-    )
-    .child(div().max_w(px(110.)).truncate().child(label))
 }

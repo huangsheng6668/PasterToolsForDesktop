@@ -20,7 +20,7 @@ use ipaste_core::model::{
     CloudOcrPromptMessage, CollectionKind, CoreSnapshot, OcrMode, OpenaiOcrProfile, PasteRequest,
     PasteResult, SearchResult, SettingsPatch,
 };
-use ipaste_core::store::{PanelRead, Store};
+use ipaste_core::store::{categories::CategoryListing, PanelRead, Store};
 use ipaste_core::util::{clean_shortcut_portable, hash_bytes, hash_text};
 use ipaste_ocr::installer::source::OcrModelStatus;
 use ipaste_ocr::installer::InstalledModel;
@@ -518,12 +518,16 @@ impl AppCommands {
         self.dispatch(|store, _, _| store.list_categories())
     }
 
+    pub(crate) fn panel_categories(&self) -> UiTask<CategoryListing> {
+        self.dispatch(|store, _, _| store.panel_categories())
+    }
+
     pub fn change_category(
         &self,
         change: ipaste_core::store::categories::CategoryChange,
-    ) -> UiTask<Vec<Category>> {
+    ) -> UiTask<CategoryListing> {
         self.dispatch(move |store, _, events| {
-            let categories = store.change_category(change)?;
+            let categories = store.change_panel_category(change)?;
             events.publish(AppEvent::ListRefreshRequested { generation: 0 });
             Ok(categories)
         })
@@ -538,7 +542,8 @@ impl AppCommands {
         request_id: u64,
         category_id: String,
         query: String,
-    ) -> UiTask<Option<Vec<CategoryItem>>> {
+        filter: crate::search::TypeFilter,
+    ) -> UiTask<Option<crate::search::CategoryResults>> {
         let latest = Arc::clone(&self.latest_query_request_id);
         self.dispatch_query(request_id, move |reader| {
             let mut items = reader.list_category_items(&category_id)?;
@@ -549,7 +554,7 @@ impl AppCommands {
                         && crate::search::matches_normalized(&item.into(), &query)
                 });
             }
-            Ok(items)
+            Ok(crate::search::CategoryResults::filter(items, filter))
         })
     }
 

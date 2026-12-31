@@ -208,11 +208,11 @@ pub fn render_shortcuts_section(
                 }),
         )
         .child(cheat_row(
-            "↑ / ↓",
+            "↑ / ↓ / ← / →",
             if zh {
-                "上下切换剪贴板记录"
+                "切换剪贴板记录（编辑搜索词时用上下键）"
             } else {
-                "Move selection"
+                "Move selection (↑ / ↓ while typing)"
             },
             theme,
         ))
